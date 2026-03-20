@@ -149,8 +149,14 @@ the two identities in the directory.
 - `GET /keys?id=alice@example.com,github:bob` -- batch lookup (public)
 - `GET /directory.json` -- full static snapshot (public)
 
-The OIDC flow uses PKCE (`code_verifier`/`code_challenge`) and `state`
-parameter validation as standard CSRF/interception protection.
+The OIDC flow uses the authorization code flow with PKCE
+(`code_verifier`/`code_challenge`) and `state` parameter validation.
+The server exchanges the authorization code for an ID Token and returns
+it to the browser (via a page that passes the token to client-side JS).
+The browser then constructs the PK Token client-side from the raw ID
+Token. The `POST /keys` endpoint accepts a Bearer token (JWT issued by
+the server during the OAuth callback) for authentication — not a cookie,
+eliminating CSRF risk.
 
 ### Static Snapshot
 
@@ -218,7 +224,7 @@ current state is adequate for our use case.
 
 - Store private keys (they live in the user's browser IndexedDB)
 - Need access to TLS session internals (proofs are client-generated)
-- Handle key recovery (not in v1)
+- Handle key recovery (not in initial release)
 
 ## 4. Encryption
 
@@ -227,17 +233,25 @@ Two layers with a clean separation.
 ### Content Encryption (AES-256-GCM)
 
 - Publisher generates a random 256-bit session key
-- Each file is encrypted: `[12-byte random IV][ciphertext + GCM tag]`
+- Each file is encrypted: `[12-byte IV][ciphertext][16-byte GCM tag]`
+  (IV prepended, 128-bit authentication tag appended — this is the
+  default layout for Web Crypto API's AES-GCM)
 - IVs MUST come from `crypto.getRandomValues()` (browser) or
   `crypto/rand` (Go)
+- No additional framing or headers — the `.enc` file is raw bytes
 - The encrypted blob is stored as `<filename>.enc` in the output directory
 
 ### Key Wrapping (age)
 
-- The session key is the "message" encrypted by age
+- The session key (32 bytes) is the "message" encrypted by age
 - Multi-recipient: one age file, multiple X25519 recipients
-- Standard age format -- the Go CLI uses `filippo.io/age`, the browser
-  publisher uses `age-encryption` JS, both produce identical output
+- Standard age format — one stanza per recipient, each containing an
+  ephemeral X25519 share. The reader calls `age.decrypt(envelope, key)`
+  which tries all stanzas automatically. No recipient identifiers are
+  stored in the envelope (unlike the v1 design's custom DAG-JSON format
+  with `did:key` entries).
+- The Go CLI uses `filippo.io/age`, the browser publisher uses
+  `age-encryption` JS — both produce byte-identical format
 - The age-encrypted blob is stored as `envelope.age` in the output
   directory
 
@@ -300,36 +314,60 @@ in every browser.
 ### Service Worker
 
 The service worker is installed when the user first visits
-`latch.example`. It combines IPFS gateway functionality with decryption:
+`latch.example`. It combines IPFS gateway functionality with decryption.
+
+The SW has two roles:
+
+1. **IPFS fetch:** Uses `@helia/verified-fetch` to retrieve content
+   from the IPFS network peer-to-peer, verified against the CID.
+2. **Decryption:** Detects `.enc` files, decrypts with the cached
+   session key, and returns plaintext bytes.
+
+The SW returns raw `Response` objects. It does NOT render iframes —
+that is the page JS's responsibility (see Content Isolation below).
 
 ```
 Incoming request: /ipfs/bafyXYZ/chapter-2.html
   |
   +-- Helia verified-fetch resolves the CID and path
   |
-  +-- Does chapter-2.html exist in the UnixFS directory?
-  |   +-- YES: serve it (unencrypted file)
-  |   +-- NO: does chapter-2.html.enc exist?
-  |       +-- YES: fetch, decrypt with cached session key,
-  |       |   serve as text/html
-  |       +-- NO: 404
+  +-- Is this an HTML file (by extension or content type)?
+  |   +-- YES: return a response that tells the page JS to
+  |   |   render this content in the sandboxed iframe
+  |   |   (whether encrypted or not — ALL IPFS-sourced HTML
+  |   |   is untrusted and must be sandboxed)
+  |   +-- NO: is it a .enc file?
+  |       +-- YES: decrypt, return with derived content type
+  |       +-- NO: return raw bytes (images, CSS, fonts, etc.)
   |
-  +-- If no session key cached for this envelope:
-      +-- Fetch ./envelope.age
+  +-- For decryption, if no session key cached:
+      +-- Fetch ./envelope.age from the same CID directory
       +-- Decrypt with age secret key from IndexedDB
       +-- Cache session key (keyed by SHA-256 of envelope)
 ```
 
-The service worker uses `@helia/verified-fetch` for IPFS content
-retrieval, the same library used by `ipfs/service-worker-gateway`.
-Content is fetched peer-to-peer from the IPFS network and verified
-against the CID. No centralized IPFS gateway is involved.
+**All HTML from IPFS paths is treated as untrusted.** This includes
+the polyglot `index.html` in each CID directory and any unencrypted
+HTML files. A malicious CID could contain an unencrypted HTML file
+with key-stealing JS; if served directly at the `latch.example` origin,
+it would have access to IndexedDB. The SW prevents this by routing all
+IPFS-sourced HTML through the sandboxed iframe.
+
+Non-HTML content (images, CSS, fonts, JSON) is served directly. These
+content types cannot execute JS and do not pose an origin-privilege
+risk.
+
+**Unauthenticated users:** If no age secret key is found in IndexedDB
+(user hasn't registered), the SW returns a page explaining that the
+content is encrypted and offering login/registration. Encrypted content
+is not served without a key.
 
 ### Content Isolation (Sandboxed Iframe)
 
-Decrypted HTML is rendered in an `<iframe>` with `sandbox="allow-scripts"`
-and WITHOUT `allow-same-origin`. A Content-Security-Policy meta tag is
-injected into the srcdoc:
+The page JS (not the service worker) renders all IPFS-sourced HTML in
+an `<iframe>` with `sandbox="allow-scripts"` and WITHOUT
+`allow-same-origin` or `allow-popups`. A Content-Security-Policy meta
+tag is injected into the srcdoc:
 
 ```html
 <meta http-equiv="Content-Security-Policy"
@@ -337,37 +375,56 @@ injected into the srcdoc:
                style-src 'unsafe-inline'">
 ```
 
-This means:
+The sandbox attribute (without `allow-same-origin`) gives the iframe an
+opaque origin, preventing access to `latch.example`'s IndexedDB, cookies,
+and DOM. The CSP blocks network requests (`fetch`, XHR, WebSocket,
+`sendBeacon`, and resource loads via `<img>`, `<script src>`, etc.).
+The two mechanisms provide defense in depth.
 
-- Content cannot access the parent frame's IndexedDB or session keys
-- Content cannot make network requests (`fetch`, XHR, WebSocket,
-  `sendBeacon` are all blocked by CSP)
-- Content cannot open popups (no `allow-popups` in sandbox)
-- A compromised publisher's HTML cannot exfiltrate anything
+Note: `sandbox="allow-scripts"` without `allow-same-origin` does NOT
+by itself block outbound network requests — `fetch()` to absolute URLs
+would still succeed from an opaque origin. The CSP `default-src 'none'`
+is what blocks network access. Both are required.
 
-Subresources and navigation are handled via `postMessage` between the
-iframe and the parent:
+**postMessage bridge** between the iframe and the parent page:
 
 - **Links:** An injected script intercepts link clicks and posts
-  `{type: 'navigate', href}` to the parent. The parent validates the
-  path (relative only, no `..` traversal, no absolute URLs), fetches
-  the `.enc` file via the service worker, decrypts, and updates the
-  iframe's `srcdoc`. The browser URL updates via `history.pushState`.
+  `{type: 'navigate', href}` to the parent. The parent fetches the
+  content via the SW, and updates the iframe's `srcdoc`. The browser
+  URL updates via `history.pushState`.
 - **Encrypted subresources:** The injected script posts
-  `{type: 'resource', src}` to the parent. The parent validates and
-  fetches the `.enc` version, decrypts, and posts back a blob URL.
+  `{type: 'resource', src}` to the parent. The parent fetches the
+  `.enc` version, decrypts, and posts back a blob URL.
 - **External links** (`https://...`) are posted to the parent, which
-  opens them via `window.open`.
+  opens them via `window.open` with `noopener`.
+
+**postMessage validation (parent side):**
+
+The parent validates all incoming messages:
+
+- `event.origin` must be `"null"` (the string — this is what sandboxed
+  iframes without `allow-same-origin` report)
+- A per-session nonce is included in each message and verified, to
+  prevent spoofing from other iframes or windows
+- Path validation uses a strict whitelist after URL-decoding:
+  only characters matching `^[a-zA-Z0-9_\-./]+$` are allowed.
+  Specifically rejected: `..` sequences (after decoding), paths
+  starting with `//`, absolute URLs, `data:` URIs, `javascript:` URIs,
+  `blob:` URIs, backslashes, null bytes, `%`-encoded characters that
+  decode to any of the above
+- Paths must resolve within the CID directory (no traversal above root)
 
 ### Why the Shared-Origin Problem Goes Away
 
 On a public IPFS gateway like `ipfs.io`, any CID can serve arbitrary JS
 that reads IndexedDB -- a malicious CID could steal cached session keys.
 
-On `latch.example`, the service worker controls what runs at the top
-level. Decrypted content always renders in a sandboxed iframe with CSP.
-The age secret key and session keys in IndexedDB are only accessible to
-the service worker and the trusted reader JS, never to decrypted content.
+On `latch.example`, the service worker ensures that ALL IPFS-sourced
+HTML (encrypted or not) is rendered in the sandboxed iframe. No
+IPFS-sourced JS ever runs at the `latch.example` origin. The age
+secret key and session keys in IndexedDB are only accessible to the
+service worker and the trusted page JS (which is served from the SW's
+cache, not from IPFS CIDs).
 
 ### Session Key Caching
 
@@ -394,11 +451,15 @@ If `latch.example` is compromised:
 
 - **The attacker cannot extract age secret keys.** They are in
   IndexedDB on the user's browser, not on the server.
-- **The attacker can push a malicious SW update.** Browsers check for
-  SW updates periodically (typically 24 hours). Until the user's
-  browser fetches the update, the old SW protects them.
+- **The attacker can push a malicious SW update.** The new SW takes
+  effect on the user's next navigation to `latch.example` (not 24
+  hours — a malicious SW can call `skipWaiting()` + `clients.claim()`
+  to activate immediately). The protection window is only until the
+  user's next visit.
 - **Mitigation:** Self-host the same codebase on your own domain.
-  The encrypted content on IPFS is domain-independent.
+  The encrypted content on IPFS is domain-independent. The page JS
+  should NOT call `registration.update()` proactively, to avoid
+  shortening the window further.
 
 ## 7. Local HTML Reader (Zero-Trust Fallback)
 
@@ -433,8 +494,29 @@ file is the reader.
 
 - No clean URL scheme (user pastes CIDs manually)
 - No service worker on `file://` (Helia runs in page JS)
-- File must be stored securely (it contains the secret key)
 - Reader code is frozen at download time (no automatic updates)
+
+### Security of the Local File
+
+The age secret key is embedded in the HTML file. Threats:
+
+- **Browser extensions** with `file://*` permissions can read the DOM
+  and extract the key when the file is open
+- **Firefox `file://` origin sharing:** by default, a local HTML file
+  can read other files in the same directory. Do not store the reader
+  alongside untrusted HTML files.
+- **Filesystem exposure:** backup systems, cloud sync (Dropbox, iCloud),
+  search indexes, and browser history may create copies or references
+
+The key within the file is encrypted with a user-chosen passphrase
+(scrypt KDF). Opening the reader prompts for the passphrase before
+deriving the age secret key. This protects against passive exposure
+(the file is useless without the passphrase) while keeping the
+zero-trust, offline model intact.
+
+Users should: not store this file in cloud-synced directories, use
+full-disk encryption, and be aware that browser extensions can access
+`file://` pages.
 
 ## 8. Polyglot index.html (Raw Gateway Fallback)
 
@@ -454,6 +536,12 @@ When opened on a raw gateway (e.g. `ipfs.io/ipfs/bafyXYZ/index.html`):
 
 This is the least convenient path (requires key paste, no clean URLs)
 but works everywhere with no dependencies.
+
+The polyglot reader MUST NOT write to IndexedDB or localStorage. The
+session key is held in JS memory only, scoped to the page lifetime.
+This prevents a malicious CID on the same shared gateway origin from
+reading cached keys. The age secret key entered by paste is also
+memory-only and discarded on page unload.
 
 ### IPLD Metadata Block
 
@@ -579,7 +667,7 @@ $ latch ./chapters/ -t @readers.txt
 
 ### Updating Recipients
 
-Re-run `latch` with the same input and a new `-t` list. In v1, this
+Re-run `latch` with the same input and a new `-t` list. This
 re-encrypts everything (new session key, new `.enc` files, new CID).
 Envelope-only rekeying is a planned future improvement.
 
@@ -597,7 +685,7 @@ latch.example/ipfs/bafyXYZ/chapter-2.html
 On raw gateways, the `index.html` reader handles navigation via the
 sandboxed iframe's postMessage bridge.
 
-### Limitations (v1)
+### Limitations (initial release)
 
 - No access tiers (one key, one envelope, all-or-nothing)
 - No incremental updates (adding a chapter = re-publish everything)
@@ -660,12 +748,40 @@ without trusting the directory operator.
 
 ## 14. Open Problems
 
-### OpenPubKey maturity
+### Service worker update security
 
-OpenPubKey's umbrella cryptography review (issue #11) remains open.
-The signing path has been hardened (constant-time bigmod), and the
-verification path only processes public inputs. Adequate for our use
-case but worth monitoring.
+A compromised `latch.example` server can push a malicious service worker
+update that takes effect on the user's next visit (via `skipWaiting()`
++ `clients.claim()`). The protection window is not 24 hours — it is
+until the next navigation. Self-hosting is the primary mitigation.
+Future work: signed SW bundles, SW hash pinning (page JS verifies the
+SW's hash before allowing key access).
+
+### PK Token lifetime and key revocation
+
+PK Tokens persist in the directory after the underlying OIDC token
+expires. There is no revocation mechanism. A user whose key is
+compromised cannot invalidate the old key without re-registering.
+Future work: a revoke endpoint, staleness detection based on OIDC
+`iat` timestamp, periodic re-attestation, TOFU-style key continuity
+checks in the CLI (warn if a key changes for a known identity).
+
+### Helia libp2p attack surface
+
+Running Helia in the service worker adds the libp2p networking stack
+(WebRTC/WebTransport, multistream-select, yamux) to the trusted
+codebase. A malicious IPFS peer cannot serve wrong content (CID
+verification catches this) but could exploit bugs in the transport
+layer. The SW has access to the age secret key in IndexedDB, so a
+transport-layer exploit could be serious. Consider restricting peer
+connections to known bootstrap nodes.
+
+### OIDC account takeover
+
+If an attacker compromises a user's Google/GitHub account, they can
+register a new age keypair. Publishers who encrypt after the takeover
+will encrypt to the attacker's key. The new PK Token is valid. Future
+work: notify users on key change, key continuity checks in the CLI.
 
 ### AES-GCM nonce reuse under rekeying
 
@@ -673,23 +789,21 @@ Random 96-bit IVs are safe for document collections (birthday bound
 ~2^48). If envelope-only rekeying is added later, re-encrypting a file
 under the same session key requires a fresh IV. This must be enforced.
 
-### PK Token lifetime and key revocation
+### AES-GCM without AAD
 
-PK Tokens persist in the directory after the underlying OIDC token
-expires. There is no revocation mechanism in v1. A user whose key is
-compromised cannot invalidate the old key without re-registering.
-Future work: a revoke endpoint, staleness detection based on OIDC
-`iat` timestamp, periodic re-attestation.
+The encrypted format does not bind ciphertext to filenames via
+Additional Authenticated Data. An attacker who controls the CID
+directory structure could swap encrypted files (e.g. swap
+`chapter-1.html.enc` and `chapter-2.html.enc`) — both decrypt
+successfully but display wrong content. Future work: use the file
+path within the CID directory as AAD.
 
-### Service worker update security
+### OpenPubKey maturity
 
-A compromised `latch.example` server can push a malicious service worker
-update. Browsers check for updates roughly every 24 hours. During this
-window, the old SW protects users. After that, the malicious SW could
-intercept decryption and exfiltrate session keys. Self-hosting is the
-real mitigation. Future work: signed SW bundles, update pinning.
+OpenPubKey's umbrella cryptography review (issue #11) remains open.
+Adequate for our use case but worth monitoring.
 
-## 15. Not in v1
+## 15. Not in Initial Release
 
 - Multiple access tiers (free/paid/vip)
 - Key recovery
