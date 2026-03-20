@@ -12,17 +12,6 @@ the browser's IndexedDB on `latch.example`, and encrypted IPFS content
 is fetched, decrypted, and rendered transparently. The same codebase can
 be self-hosted for zero-trust operation.
 
-### What Changed From v1
-
-The original latch design relied on wallet-based PKI (EIP-5630) that no
-wallet ever implemented. v2 replaces it with:
-
-- **Key discovery:** OAuth login + public directory with OpenPubKey proofs
-- **Reader:** A service-worker-based IPFS gateway with a decryption layer
-- **Encryption:** age envelopes for key wrapping + AES-256-GCM for content
-- **Publishing:** Go CLI or browser-based publisher, identical output
-- **Distribution:** Encrypted UnixFS directories on IPFS
-
 ### Core Principles
 
 - Decryption is purely client-side
@@ -120,8 +109,10 @@ any self-hosted instance).
    b. Replaces the provider's RSA signature with a GQ signature --
       a zero-knowledge proof that the provider signed the token,
       without revealing the actual signature (which could be replayed)
-   c. Adds a second signature using the user's age key, proving they
-      control the key committed to in the nonce
+   c. Adds a Client Instance Claims (CIC) structure signed with a
+      signing key associated with the user's age key, proving control
+      of the key committed to in the nonce (see OpenPubKey spec for
+      the CIC construction)
 7. Browser sends the PK Token + public key to the server
 8. Server validates the PK Token (GQ signature against provider's JWKS,
    nonce binding, email/username claim) and stores the entry
@@ -194,7 +185,8 @@ OIDC ID Token where:
    signed the token, without revealing the signature itself
 2. The OIDC `nonce` claim contains `hash(age_public_key)`, binding the
    provider's attestation to the user's age key
-3. A second signature from the user's key proves possession
+3. A CIC (Client Instance Claims) structure proves the user controls
+   the key committed to in the nonce
 
 **Verification (by publisher):**
 
@@ -211,20 +203,12 @@ could be replayed to impersonate the user at other services that accept
 OIDC tokens. The GQ signature proves the provider signed the token
 without revealing the signature, eliminating this replay risk.
 
-**Security note on timing side-channels:** OpenPubKey's GQ implementation
-migrated signing operations to `filippo.io/bigmod` (constant-time) in
-2023. The verification path still uses `math/big`, but verification only
-processes public inputs, so timing leaks are not exploitable. The
-project's umbrella crypto review (issue #11) remains open but the
-current state is adequate for our use case.
-
 **Reference:** https://github.com/openpubkey/openpubkey
 
 ### What the Key Directory Does NOT Do
 
 - Store private keys (they live in the user's browser IndexedDB)
 - Need access to TLS session internals (proofs are client-generated)
-- Handle key recovery (not in initial release)
 
 ## 4. Encryption
 
@@ -247,9 +231,7 @@ Two layers with a clean separation.
 - Multi-recipient: one age file, multiple X25519 recipients
 - Standard age format — one stanza per recipient, each containing an
   ephemeral X25519 share. The reader calls `age.decrypt(envelope, key)`
-  which tries all stanzas automatically. No recipient identifiers are
-  stored in the envelope (unlike the v1 design's custom DAG-JSON format
-  with `did:key` entries).
+  which tries all stanzas automatically.
 - The Go CLI uses `filippo.io/age`, the browser publisher uses
   `age-encryption` JS — both produce byte-identical format
 - The age-encrypted blob is stored as `envelope.age` in the output
@@ -257,8 +239,9 @@ Two layers with a clean separation.
 
 ### Why This Split
 
-- Adding or removing recipients means re-encrypting the envelope only.
-  The `.enc` files do not change.
+- Content and key wrapping are independent. In the future, changing the
+  recipient list can re-encrypt only the envelope, leaving `.enc` files
+  unchanged. (The initial release re-encrypts everything for simplicity.)
 - age handles multi-recipient crypto (ECDH, key wrapping). We treat it
   as a black box.
 - Content encryption uses the fastest browser primitive (native AES-GCM).
@@ -353,9 +336,9 @@ with key-stealing JS; if served directly at the `latch.example` origin,
 it would have access to IndexedDB. The SW prevents this by routing all
 IPFS-sourced HTML through the sandboxed iframe.
 
-Non-HTML content (images, CSS, fonts, JSON) is served directly. These
-content types cannot execute JS and do not pose an origin-privilege
-risk.
+Non-HTML content (raster images, CSS, fonts, JSON) is served directly
+with appropriate content types. SVG files are treated as HTML (they can
+contain `<script>` tags) and routed through the sandboxed iframe.
 
 **Unauthenticated users:** If no age secret key is found in IndexedDB
 (user hasn't registered), the SW returns a page explaining that the
@@ -414,18 +397,6 @@ The parent validates all incoming messages:
   decode to any of the above
 - Paths must resolve within the CID directory (no traversal above root)
 
-### Why the Shared-Origin Problem Goes Away
-
-On a public IPFS gateway like `ipfs.io`, any CID can serve arbitrary JS
-that reads IndexedDB -- a malicious CID could steal cached session keys.
-
-On `latch.example`, the service worker ensures that ALL IPFS-sourced
-HTML (encrypted or not) is rendered in the sandboxed iframe. No
-IPFS-sourced JS ever runs at the `latch.example` origin. The age
-secret key and session keys in IndexedDB are only accessible to the
-service worker and the trusted page JS (which is served from the SW's
-cache, not from IPFS CIDs).
-
 ### Session Key Caching
 
 Session keys are cached in IndexedDB, keyed by the SHA-256 hash of
@@ -434,32 +405,21 @@ The age secret key is also in IndexedDB, stored at registration time.
 
 ### Offline Support
 
-Once the service worker is installed, `latch.example` works offline:
-
-- The SW and reader JS are cached by the service worker
-- Helia can fetch from IPFS peers directly (no server needed)
-- The age key is in IndexedDB (local)
-- Previously read content may be in the Helia blockstore cache
-
-If the `latch.example` server goes down, existing users are unaffected.
-The SW continues running cached code. New users cannot register, but
-existing users can read content.
+Once the service worker is installed, `latch.example` works without
+the server. The SW and reader JS are cached locally, Helia fetches
+from IPFS peers directly, and the age key is in IndexedDB. If the
+server goes down, existing users can still read content. New users
+cannot register until the server returns.
 
 ### Server Compromise Model
 
-If `latch.example` is compromised:
-
-- **The attacker cannot extract age secret keys.** They are in
-  IndexedDB on the user's browser, not on the server.
-- **The attacker can push a malicious SW update.** The new SW takes
-  effect on the user's next navigation to `latch.example` (not 24
-  hours — a malicious SW can call `skipWaiting()` + `clients.claim()`
-  to activate immediately). The protection window is only until the
-  user's next visit.
-- **Mitigation:** Self-host the same codebase on your own domain.
-  The encrypted content on IPFS is domain-independent. The page JS
-  should NOT call `registration.update()` proactively, to avoid
-  shortening the window further.
+If `latch.example` is compromised, the attacker cannot extract age
+secret keys (they are in IndexedDB on users' browsers, not on the
+server). The attacker can push a malicious SW update that takes effect
+on a user's next navigation (`skipWaiting()` + `clients.claim()` allow
+immediate activation). The page JS should not call
+`registration.update()` proactively to avoid shortening this window.
+Self-hosting eliminates this risk entirely.
 
 ## 7. Local HTML Reader (Zero-Trust Fallback)
 
@@ -481,14 +441,6 @@ HTML reader file provides a fully self-contained reading experience.
 
 No server dependency. No key pasting. The key is in the file, and the
 file is the reader.
-
-### When to Use
-
-- When `latch.example` is down or untrusted
-- For maximum security (no origin, no server)
-- Offline reading (with IPFS peers available on local network)
-- As a backup if the user clears browser data (losing the key from
-  `latch.example`'s IndexedDB)
 
 ### Limitations
 
@@ -685,9 +637,9 @@ latch.example/ipfs/bafyXYZ/chapter-2.html
 On raw gateways, the `index.html` reader handles navigation via the
 sandboxed iframe's postMessage bridge.
 
-### Limitations (initial release)
+### Limitations
 
-- No access tiers (one key, one envelope, all-or-nothing)
+- All-or-nothing access (one session key per collection)
 - No incremental updates (adding a chapter = re-publish everything)
 - No ordering metadata beyond the TOC in `index.html`
 
@@ -695,25 +647,18 @@ sandboxed iframe's postMessage bridge.
 
 ### Three Tiers
 
-**Tier 1: Zero trust (local HTML reader).**
-The user opens their local reader file. Decryption is entirely local.
-No server contacted. Key is embedded in the file. IPFS content is
-fetched peer-to-peer via Helia and verified by CID.
+Tier 1 (local HTML reader): zero trust. The user opens their local
+reader file. Decryption is entirely local, fetched peer-to-peer via
+Helia, verified by CID.
 
-**Tier 2: Trust the hosted origin (latch.example).**
-The user reads via `latch.example`. The service worker handles IPFS
-fetch and decryption. The age secret key is in IndexedDB on that
-origin. Trust requirements: the SW code is not tampered with. A
-compromised server could push a malicious SW update, but the old SW
-continues running until the browser checks for updates. Self-hosting
-the same codebase eliminates this risk.
+Tier 2 (hosted, `latch.example`): trust the origin. The service worker
+handles IPFS fetch and decryption. The age key is in IndexedDB. A
+compromised server could push a malicious SW update (see Open Problems).
+Self-hosting the same codebase eliminates this.
 
-**Tier 3: Trust a raw IPFS gateway.**
-The user pastes their key into the `index.html` reader on a third-party
-gateway. The gateway sees the encrypted bytes but not the key or
-plaintext. However, a malicious `index.html` on the same gateway origin
-could read IndexedDB. Session keys should not be cached on shared
-gateways.
+Tier 3 (raw IPFS gateway): trust the gateway origin. The user pastes
+their key into the `index.html` reader. The polyglot reader never
+writes to persistent storage, keeping keys in memory only.
 
 ### Trust at Publish Time
 
@@ -801,16 +746,19 @@ path within the CID directory as AAD.
 ### OpenPubKey maturity
 
 OpenPubKey's umbrella cryptography review (issue #11) remains open.
-Adequate for our use case but worth monitoring.
+The signing path uses constant-time arithmetic (`filippo.io/bigmod`);
+the verification path uses `math/big` but only processes public inputs,
+so timing leaks are not exploitable. Adequate for our use case but
+worth monitoring.
 
-## 15. Not in Initial Release
+## 15. Future Work
 
-- Multiple access tiers (free/paid/vip)
+- Per-file access control (multiple session keys per collection)
 - Key recovery
-- Envelope-only re-keying
+- Envelope-only re-keying (change recipients without re-encrypting content)
 - Key revocation
 - IPNS for mutable content pointers
-- Passkey PRF extension for key derivation (eliminates key storage)
+- Passkey PRF extension for key derivation
 
 ## 16. Dependencies
 
