@@ -3,99 +3,111 @@
 ## 1. Overview
 
 Latch v2 is a system for publishing encrypted HTML content to IPFS, where
-readers decrypt in the browser using a personal key obtained through an
-OAuth-based key directory.
+readers decrypt in the browser using a personal key managed by a hosted
+IPFS gateway with built-in decryption.
 
-The original latch design struggled with PKI: there was no reliable way to
-encrypt to someone without prior setup. v2 sidesteps this by running a key
-directory service where users log in (Google, GitHub), generate a keypair in
-the browser, and publish their public key. Publishers look up recipients by
-email or GitHub username and encrypt to them.
+The hosted gateway (`latch.example`) serves as both the key directory and
+the reader. Users register via OAuth, their age secret key is stored in
+the browser's IndexedDB on `latch.example`, and encrypted IPFS content
+is fetched, decrypted, and rendered transparently. The same codebase can
+be self-hosted for zero-trust operation.
 
 ### What Changed From v1
 
-The original latch design was ambitious: wallet-based decryption, service
-worker IPFS gateways, EIP-5630, threshold decryption networks. Most of that
-was blocked on wallet support that never materialized.
+The original latch design relied on wallet-based PKI (EIP-5630) that no
+wallet ever implemented. v2 replaces it with:
 
-v2 strips it down:
-
-- **Key discovery:** OAuth login + public directory replaces wallet/SSH/Keybase PKI
-- **Reader:** A single-page app in `index.html`, no service worker
+- **Key discovery:** OAuth login + public directory with OpenPubKey proofs
+- **Reader:** A service-worker-based IPFS gateway with a decryption layer
 - **Encryption:** age envelopes for key wrapping + AES-256-GCM for content
-- **Publishing:** Go CLI or browser-based publisher, both produce identical output
+- **Publishing:** Go CLI or browser-based publisher, identical output
 - **Distribution:** Encrypted UnixFS directories on IPFS
 
-### Core Principles (Unchanged)
+### Core Principles
 
-- Every encrypted document is a self-contained, bootable HTML file
 - Decryption is purely client-side
-- The reader can be hosted anywhere (or opened from any IPFS gateway)
+- The reader/gateway can be self-hosted (same codebase as the hosted version)
 - Access control is based on age X25519 keys
-- Minimum trust: the key directory server never sees private keys
+- The key directory server never sees private keys
+- OpenPubKey proofs make identity-to-key bindings verifiable without
+  trusting the directory operator
 
 ## 2. System Architecture
 
-Five components:
-
 ```
-+----------------------+     +----------------------+
-|  Key Directory       |     |  IPFS Network        |
-|  (Cloudflare Worker) |     |                      |
-|                      |     |  - Encrypted files   |
-|  - Google/GitHub     |     |  - age envelopes     |
-|    OAuth login       |     |  - UnixFS dirs       |
-|  - id->pubkey        |     |                      |
-|    registration      |     +------+-----^---------+
-|  - directory API     |            |     |
-|  - static snapshot   |      fetch |     | pin
-|    export            |            |     |
-+------+-------+-------+    +-------v-----+---------+
-       |       |             |  Browser Reader       |
-       |       |             |  (index.html SPA)     |
- lookup|       |lookup       |                       |
-       |       |             |  - age-encryption JS  |
-+------v---+ +-v----------+ |  - Web Crypto AES-GCM |
-| latch    | | Browser    | |  - Key paste/file UI  |
-| CLI (Go) | | Publisher  | |  - IndexedDB key cache|
-|          | | (HTML+JS)  | |                       |
-| age ref  | |            | +-----------------------+
-| impl     | | age-encrypt|
-| AES-GCM  | | JS + Web   |
-| polyglot | | Crypto     |
-| builder  | | same output|
-+----------+ +------------+
++----------------------------------------------+
+|  latch.example                               |
+|  (hosted IPFS gateway + key directory)       |
+|                                              |
+|  +------------------+ +-------------------+  |
+|  | Key Directory    | | Service Worker    |  |
+|  | - OAuth login    | | - Helia/verified- |  |
+|  | - id->pubkey     | |   fetch for IPFS  |  |
+|  | - PK Token proofs| | - .enc detection  |  |
+|  | - directory API  | |   + decryption    |  |
+|  +------------------+ | - session key     |  |
+|                       |   cache           |  |
+|  Age secret key in    | - sandboxed       |  |
+|  IndexedDB (never     |   iframe render   |  |
+|  leaves this origin)  +-------------------+  |
++------+-------+------+----------+-------------+
+       |       |      |          |
+ lookup|       |lookup|    Helia |
+       |       |      |  (P2P)  |
++------v---+ +-v----+ |  +------v-----------+
+| latch    | |Browser| |  | IPFS Network     |
+| CLI (Go) | |Publi- | |  | - Encrypted files|
+|          | |sher   | |  | - age envelopes  |
++----------+ +-------+ |  | - UnixFS dirs    |
+                        |  +------------------+
+               +--------v--------+
+               | Self-hosted     |
+               | (same codebase) |
+               | OR              |
+               | Local HTML file |
+               | (offline,       |
+               |  zero-trust)    |
+               +-----------------+
 ```
 
 ### Flow
 
-1. **Registration:** User visits the key directory, logs in with Google or
-   GitHub. Browser generates an X25519 keypair using `age-encryption` JS.
-   Public key is sent to the directory. User is shown their secret key and
-   told to save it. The server never sees the private key.
+1. **Registration:** User visits `latch.example`, logs in with Google or
+   GitHub. Browser generates an X25519 keypair. Public key is published
+   to the directory with an OpenPubKey PK Token proof. The age secret key
+   is stored in IndexedDB on `latch.example`. User is offered a backup
+   download of a local HTML reader file with the key embedded.
 
 2. **Publishing (CLI):** Publisher runs `latch`, specifying recipients by
-   email or `github:username`. The CLI fetches public keys from the
-   directory, generates a random AES-256 session key, encrypts content with
-   AES-GCM, wraps the session key in an age envelope to all recipients,
-   builds a polyglot HTML file, and writes a UnixFS-ready directory. The
-   publisher pins to IPFS using their own tooling.
+   email or `github:username`. CLI fetches public keys from the directory,
+   encrypts content, writes a UnixFS-ready directory. Publisher pins to
+   IPFS using their own tooling.
 
-3. **Publishing (browser):** Same as CLI, but in a web UI. User drags in
-   files, specifies recipients, downloads a zip of the output directory.
+3. **Publishing (browser):** Same as CLI, but in a web UI on
+   `latch.example`. Downloads a zip of the output directory.
 
-4. **Reading:** User opens the CID on any IPFS gateway. The `index.html`
-   bootstraps the reader SPA. If no cached key, user pastes or picks their
-   age secret key. The reader decrypts the envelope to obtain the session
-   key, fetches and decrypts `.enc` files, renders HTML content. The session
-   key is cached in IndexedDB for that origin. Navigation between pages is
-   SPA-style with link interception.
+4. **Reading (hosted):** User navigates to
+   `latch.example/ipfs/bafyXYZ/chapter-2.html`. The service worker
+   intercepts, fetches the content via Helia from the IPFS network,
+   detects `.enc` files, decrypts using the cached session key (or
+   unwraps from `envelope.age` using the age key in IndexedDB), and
+   renders in a sandboxed iframe. Clean URLs, no key pasting, no popups.
 
-## 3. Key Directory (Cloudflare Worker + D1)
+5. **Reading (self-hosted):** Same as hosted, on a different domain.
+   User registers their key on that instance.
+
+6. **Reading (local HTML file):** User opens their downloaded reader
+   file, enters a CID. The file uses Helia to fetch and decrypt IPFS
+   content directly. No server dependency.
+
+## 3. Key Directory
+
+The key directory is part of the `latch.example` web application (or
+any self-hosted instance).
 
 ### Registration Flow (OpenPubKey)
 
-1. User visits the key directory (e.g. `keys.latch.example`)
+1. User visits `latch.example`
 2. Browser generates an X25519 keypair using `age-encryption` JS
 3. User clicks "Sign in with Google" or "Sign in with GitHub"
 4. Browser initiates the OIDC flow with `nonce = hash(age_public_key)`
@@ -110,16 +122,12 @@ Five components:
       without revealing the actual signature (which could be replayed)
    c. Adds a second signature using the user's age key, proving they
       control the key committed to in the nonce
-7. Browser sends the PK Token + public key to the Cloudflare Worker
-8. Worker validates the PK Token (GQ signature against provider's JWKS,
-   nonce binding, email/username claim) and stores the entry in D1
-9. Browser displays the secret key: "Save this key. You will need it to
-   read encrypted content. We do not store it and cannot recover it."
-
-**Key insight:** The Cloudflare Worker does not need access to TLS
-session internals. The proof is constructed entirely client-side using
-the standard OIDC token. The provider participates unknowingly through
-its normal OIDC signing.
+7. Browser sends the PK Token + public key to the server
+8. Server validates the PK Token (GQ signature against provider's JWKS,
+   nonce binding, email/username claim) and stores the entry
+9. Age secret key is stored in IndexedDB on `latch.example`
+10. User is offered: "Download your backup reader" -- a local HTML file
+    with the key embedded, for offline/zero-trust use
 
 ### Identifiers
 
@@ -127,19 +135,22 @@ its normal OIDC signing.
 - **GitHub OAuth:** `github:username` (e.g. `github:dannyob`). GitHub does
   not guarantee email access, so we use the username.
 
-Users who log in with both providers can choose to associate the same public
-key with both identities. The UI warns that this publicly links the two
-identities in the directory.
+Users who log in with both providers can choose to associate the same
+public key with both identities. The UI warns that this publicly links
+the two identities in the directory.
 
 ### API Endpoints
 
 - `GET /auth/google` -- initiate Google OAuth
 - `GET /auth/github` -- initiate GitHub OAuth
-- `GET /auth/callback` -- OAuth callback, returns JWT session token
-- `POST /keys` -- register a public key (authenticated)
+- `GET /auth/callback` -- OAuth callback
+- `POST /keys` -- register a public key (authenticated, Bearer token)
 - `GET /keys?id=alice@example.com` -- look up a single key (public)
 - `GET /keys?id=alice@example.com,github:bob` -- batch lookup (public)
 - `GET /directory.json` -- full static snapshot (public)
+
+The OIDC flow uses PKCE (`code_verifier`/`code_challenge`) and `state`
+parameter validation as standard CSRF/interception protection.
 
 ### Static Snapshot
 
@@ -164,8 +175,8 @@ identities in the directory.
 }
 ```
 
-Regenerated on every key registration. The Go CLI downloads this and works
-offline.
+Regenerated on every key registration. The Go CLI downloads this and
+works offline.
 
 ### OpenPubKey PK Token Proofs
 
@@ -178,20 +189,6 @@ OIDC ID Token where:
 2. The OIDC `nonce` claim contains `hash(age_public_key)`, binding the
    provider's attestation to the user's age key
 3. A second signature from the user's key proves possession
-
-**What the proof covers:**
-
-- The OIDC provider (Google, GitHub) authenticated this identity
-- The user's age public key was committed to during that authentication
-  (via the nonce binding)
-- The user proved possession of the corresponding private key
-
-**What it does not cover:**
-
-- Whether the user still controls the private key
-- Whether the user's OIDC account has been compromised since registration
-- Key freshness (the OIDC token has a short expiry, but the PK Token
-  persists in the directory after that)
 
 **Verification (by publisher):**
 
@@ -217,10 +214,9 @@ current state is adequate for our use case.
 
 **Reference:** https://github.com/openpubkey/openpubkey
 
-### What This Service Does NOT Do
+### What the Key Directory Does NOT Do
 
-- Store private keys
-- Store or serve content
+- Store private keys (they live in the user's browser IndexedDB)
 - Need access to TLS session internals (proofs are client-generated)
 - Handle key recovery (not in v1)
 
@@ -232,8 +228,9 @@ Two layers with a clean separation.
 
 - Publisher generates a random 256-bit session key
 - Each file is encrypted: `[12-byte random IV][ciphertext + GCM tag]`
+- IVs MUST come from `crypto.getRandomValues()` (browser) or
+  `crypto/rand` (Go)
 - The encrypted blob is stored as `<filename>.enc` in the output directory
-- Decryption uses the Web Crypto API (`crypto.subtle`) in the browser
 
 ### Key Wrapping (age)
 
@@ -241,23 +238,15 @@ Two layers with a clean separation.
 - Multi-recipient: one age file, multiple X25519 recipients
 - Standard age format -- the Go CLI uses `filippo.io/age`, the browser
   publisher uses `age-encryption` JS, both produce identical output
-- The age-encrypted blob is stored as `envelope.age` in the output directory
-
-### Decryption in the Reader
-
-1. Fetch `envelope.age`
-2. Decrypt with `age-encryption` JS using the user's secret key to obtain
-   the 32-byte session key
-3. Fetch the target `.enc` file
-4. Decrypt with `crypto.subtle.decrypt("AES-GCM", ...)` to obtain plaintext
-5. Render
+- The age-encrypted blob is stored as `envelope.age` in the output
+  directory
 
 ### Why This Split
 
 - Adding or removing recipients means re-encrypting the envelope only.
   The `.enc` files do not change.
-- age handles multi-recipient crypto (ECDH, key wrapping). We treat it as
-  a black box.
+- age handles multi-recipient crypto (ECDH, key wrapping). We treat it
+  as a black box.
 - Content encryption uses the fastest browser primitive (native AES-GCM).
 
 ## 5. Output Format (UnixFS Directory)
@@ -294,94 +283,177 @@ bafyCollectionCID/
 - Unencrypted files (e.g. CSS, fonts) can coexist in the directory.
 - One envelope per directory, one session key, all-or-nothing access.
 
-## 6. Browser Reader (index.html)
+## 6. Hosted Reader (latch.example)
 
-A single-page application embedded in `index.html`. No service worker.
-
-### Bootstrap Flow
-
-```
-index.html loads
-  |
-  +-- Check IndexedDB for cached session key
-  |   +-- FOUND: skip to content load
-  |   +-- NOT FOUND:
-  |       +-- Show key input UI (paste box + file picker)
-  |       +-- User provides age secret key
-  |       +-- Fetch ./envelope.age, decrypt -> session key
-  |       +-- Cache session key in IndexedDB
-  |
-  +-- Determine target content:
-  |   +-- Hash fragment? (e.g. #chapter-2.html) -> load that
-  |   +-- No fragment -> load index.html.enc (default content)
-  |
-  +-- Fetch target .enc file, decrypt with AES-GCM
-  |
-  +-- Render decrypted HTML into sandboxed iframe
-  |   (srcdoc, no allow-same-origin -- content cannot access
-  |    the parent frame's IndexedDB, JS context, or session keys)
-  |
-  +-- Iframe content communicates with parent via postMessage:
-  |   +-- Link clicks: iframe posts {type: 'navigate', href: '...'}
-  |   |   Parent fetches .enc, decrypts, updates iframe srcdoc
-  |   +-- Encrypted subresources: iframe posts {type: 'resource', src: '...'}
-  |       Parent fetches .enc, decrypts, posts back blob URL
-  |
-  +-- Done. Navigation is SPA-style from here.
-```
+The primary reading experience. `latch.example` is an IPFS gateway with
+a decryption layer, backed by a service worker.
 
 ### URL Scheme
 
-The canonical shareable URL uses hash fragments:
-
 ```
-/ipfs/bafyCollectionCID/index.html#chapter-2.html
+https://latch.example/ipfs/bafyCollectionCID/chapter-2.html
 ```
 
-The gateway serves `index.html` (the fragment is client-only). The reader
-JS reads `location.hash` and loads the right content. Navigation updates
-the hash.
+Clean, shareable URLs. No hash fragments, no custom protocols. Works
+in every browser.
 
-Clean paths like `/ipfs/bafyCollectionCID/chapter-2.html` also work if
-loaded through a hosting server that returns the bootstrap for all paths
-(see Section 8). On a raw IPFS gateway, use the hash form.
+### Service Worker
+
+The service worker is installed when the user first visits
+`latch.example`. It combines IPFS gateway functionality with decryption:
+
+```
+Incoming request: /ipfs/bafyXYZ/chapter-2.html
+  |
+  +-- Helia verified-fetch resolves the CID and path
+  |
+  +-- Does chapter-2.html exist in the UnixFS directory?
+  |   +-- YES: serve it (unencrypted file)
+  |   +-- NO: does chapter-2.html.enc exist?
+  |       +-- YES: fetch, decrypt with cached session key,
+  |       |   serve as text/html
+  |       +-- NO: 404
+  |
+  +-- If no session key cached for this envelope:
+      +-- Fetch ./envelope.age
+      +-- Decrypt with age secret key from IndexedDB
+      +-- Cache session key (keyed by SHA-256 of envelope)
+```
+
+The service worker uses `@helia/verified-fetch` for IPFS content
+retrieval, the same library used by `ipfs/service-worker-gateway`.
+Content is fetched peer-to-peer from the IPFS network and verified
+against the CID. No centralized IPFS gateway is involved.
 
 ### Content Isolation (Sandboxed Iframe)
 
-Decrypted HTML is rendered in an `<iframe>` with the `sandbox` attribute
-but WITHOUT `allow-same-origin`. This means:
+Decrypted HTML is rendered in an `<iframe>` with `sandbox="allow-scripts"`
+and WITHOUT `allow-same-origin`. A Content-Security-Policy meta tag is
+injected into the srcdoc:
+
+```html
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline';
+               style-src 'unsafe-inline'">
+```
+
+This means:
 
 - Content cannot access the parent frame's IndexedDB or session keys
-- Content cannot run scripts that reach the reader's JS context
-- A compromised publisher's HTML cannot exfiltrate keys
-- CSS, images, and other subresources inside the iframe cannot trigger
-  fetches to the network (the iframe has no origin)
+- Content cannot make network requests (`fetch`, XHR, WebSocket,
+  `sendBeacon` are all blocked by CSP)
+- Content cannot open popups (no `allow-popups` in sandbox)
+- A compromised publisher's HTML cannot exfiltrate anything
 
-The iframe uses `srcdoc` to receive decrypted HTML. Subresources and
-navigation are handled via `postMessage` between the iframe and the
-parent:
+Subresources and navigation are handled via `postMessage` between the
+iframe and the parent:
 
-- **Links:** The publish tool injects a small script into the decrypted
-  HTML that intercepts link clicks and posts `{type: 'navigate', href}`
-  to the parent. The parent fetches the `.enc` file, decrypts, and
-  updates the iframe's `srcdoc`.
-- **Images and other resources:** The injected script rewrites resource
-  URLs to placeholders, posts `{type: 'resource', src}` to the parent,
-  and the parent responds with a blob URL after decryption. The script
-  replaces the placeholder with the blob URL.
-- **External links** (`https://...`) open in a new tab directly.
+- **Links:** An injected script intercepts link clicks and posts
+  `{type: 'navigate', href}` to the parent. The parent validates the
+  path (relative only, no `..` traversal, no absolute URLs), fetches
+  the `.enc` file via the service worker, decrypts, and updates the
+  iframe's `srcdoc`. The browser URL updates via `history.pushState`.
+- **Encrypted subresources:** The injected script posts
+  `{type: 'resource', src}` to the parent. The parent validates and
+  fetches the `.enc` version, decrypts, and posts back a blob URL.
+- **External links** (`https://...`) are posted to the parent, which
+  opens them via `window.open`.
 
-This eliminates the need for `data-enc-src` rewriting at publish time.
-The publish tool leaves HTML unchanged; the reader handles everything
-at render time via the iframe's injected script.
+### Why the Shared-Origin Problem Goes Away
 
-### What index.html Contains
+On a public IPFS gateway like `ipfs.io`, any CID can serve arbitrary JS
+that reads IndexedDB -- a malicious CID could steal cached session keys.
 
-- Human-readable explanation of what this encrypted content is
-- The key input UI (paste box, file picker, unlock button)
-- The reader SPA JavaScript
-- `age-encryption` JS library (~30KB minified)
-- IPLD metadata block (unencrypted, for discoverability)
+On `latch.example`, the service worker controls what runs at the top
+level. Decrypted content always renders in a sandboxed iframe with CSP.
+The age secret key and session keys in IndexedDB are only accessible to
+the service worker and the trusted reader JS, never to decrypted content.
+
+### Session Key Caching
+
+Session keys are cached in IndexedDB, keyed by the SHA-256 hash of
+`envelope.age`. Different documents on the same origin do not collide.
+The age secret key is also in IndexedDB, stored at registration time.
+
+### Offline Support
+
+Once the service worker is installed, `latch.example` works offline:
+
+- The SW and reader JS are cached by the service worker
+- Helia can fetch from IPFS peers directly (no server needed)
+- The age key is in IndexedDB (local)
+- Previously read content may be in the Helia blockstore cache
+
+If the `latch.example` server goes down, existing users are unaffected.
+The SW continues running cached code. New users cannot register, but
+existing users can read content.
+
+### Server Compromise Model
+
+If `latch.example` is compromised:
+
+- **The attacker cannot extract age secret keys.** They are in
+  IndexedDB on the user's browser, not on the server.
+- **The attacker can push a malicious SW update.** Browsers check for
+  SW updates periodically (typically 24 hours). Until the user's
+  browser fetches the update, the old SW protects them.
+- **Mitigation:** Self-host the same codebase on your own domain.
+  The encrypted content on IPFS is domain-independent.
+
+## 7. Local HTML Reader (Zero-Trust Fallback)
+
+For users who do not want to depend on any hosted service, the local
+HTML reader file provides a fully self-contained reading experience.
+
+### What It Contains
+
+- The user's age secret key (embedded at download time)
+- Helia verified-fetch (for P2P IPFS content retrieval)
+- The reader SPA (sandboxed iframe rendering, decryption)
+- A CID input field
+
+### Usage
+
+1. Open the file in a browser (file:// or localhost)
+2. Enter a CID
+3. Content is fetched from IPFS via Helia, decrypted, and rendered
+
+No server dependency. No key pasting. The key is in the file, and the
+file is the reader.
+
+### When to Use
+
+- When `latch.example` is down or untrusted
+- For maximum security (no origin, no server)
+- Offline reading (with IPFS peers available on local network)
+- As a backup if the user clears browser data (losing the key from
+  `latch.example`'s IndexedDB)
+
+### Limitations
+
+- No clean URL scheme (user pastes CIDs manually)
+- No service worker on `file://` (Helia runs in page JS)
+- File must be stored securely (it contains the secret key)
+- Reader code is frozen at download time (no automatic updates)
+
+## 8. Polyglot index.html (Raw Gateway Fallback)
+
+Every encrypted UnixFS directory includes an `index.html` that works
+on any raw IPFS gateway. It is both human-readable documentation and a
+functional reader.
+
+### What It Does
+
+When opened on a raw gateway (e.g. `ipfs.io/ipfs/bafyXYZ/index.html`):
+
+1. Explains what this encrypted content is
+2. Offers a key input UI (paste box + file picker)
+3. Fetches `./envelope.age` and `.enc` files via normal `fetch()`
+   (the gateway resolves them from the UnixFS directory)
+4. Decrypts and renders in a sandboxed iframe
+
+This is the least convenient path (requires key paste, no clean URLs)
+but works everywhere with no dependencies.
 
 ### IPLD Metadata Block
 
@@ -401,36 +473,7 @@ at render time via the iframe's injected script.
 For collections, `type` is `"collection"` and `meta` may include a `toc`
 array. The `version` field allows future readers to detect format changes.
 
-### Session Key Caching
-
-The session key is cached in IndexedDB, keyed by the SHA-256 hash of
-`envelope.age`. This ensures different documents on the same origin
-do not collide. IndexedDB is origin-scoped, so a user who reads a
-document on `ipfs.io` will need to re-enter their age secret key if
-they open the same CID on `dweb.link`.
-
-The reader always looks for `./envelope.age` relative to `index.html`.
-
-### Error Handling
-
-If the user's key does not match any recipient in the envelope, age
-decryption fails. The reader catches this and shows "Your key does not
-match any recipient for this document" rather than a generic error. If
-the key format is invalid (not an age secret key), the reader shows a
-format error before attempting decryption.
-
-### Compatibility
-
-The reader works on any IPFS gateway that serves UnixFS directories. It
-also works if the files are served from a regular HTTP server, a CDN, or
-localhost. The only requirement is that `fetch('./envelope.age')` and
-`fetch('./something.html.enc')` resolve relative to `index.html`.
-
-If a service-worker-gateway (e.g. inbrowser.link) is active, the reader
-works through it without conflict -- it just uses normal `fetch()` calls,
-which the existing service worker handles for IPFS resolution.
-
-## 7. Publish Tool (Go CLI)
+## 9. Publish Tool (Go CLI)
 
 ### Usage
 
@@ -472,9 +515,9 @@ age1ql3z7hjy54...
 
 1. Fetch the directory (download `directory.json` or query the API) to
    resolve identifiers to age public keys. Bare `age1...` keys are used
-   directly.
+   directly. Verify PK Tokens against provider JWKS.
 2. Generate a random 256-bit AES session key. IVs for each file MUST
-   come from `crypto.getRandomValues()` (browser) or `crypto/rand` (Go).
+   come from `crypto/rand`.
 3. Encrypt each input file with AES-256-GCM. Write as `<name>.enc`.
 4. Build the age envelope. Encrypt the session key to all recipients
    using `filippo.io/age`. Write as `envelope.age`.
@@ -486,8 +529,7 @@ The Go binary ships with the reader JS embedded via Go's `embed` package.
 
 If a recipient identifier is not found in the directory, the CLI errors
 with a message naming the missing identifiers. It does not silently skip
-them -- partial encryption to a subset of intended recipients is worse
-than failing loudly.
+them.
 
 ### IPFS Pinning
 
@@ -497,15 +539,15 @@ Not built in. Users pin with their own tooling:
 $ ipfs add -r ./bafyabc123/
 ```
 
-## 8. Browser Publisher
+## 10. Browser Publisher
 
-A static HTML page hosted alongside the key directory (or anywhere).
-Produces identical output to the Go CLI.
+A page on `latch.example` (or self-hosted). Produces identical output
+to the Go CLI.
 
 ### UI
 
-1. **Recipients:** Text area for identifiers (one per line or
-   comma-separated). Fetches public keys from the directory API.
+1. **Recipients:** Text area for identifiers. Fetches and verifies
+   public keys from the directory API.
 2. **Content:** Paste HTML into an editor, or drag-and-drop files.
 3. **Encrypt:** Runs encryption locally in the browser.
 4. **Output:** Downloads a zip of the output directory.
@@ -516,16 +558,15 @@ Identical to the Go CLI:
 
 - `age-encryption` JS for the envelope
 - Web Crypto AES-GCM for content encryption
-- Same subresource rewriting
 - Same `index.html` template with reader JS inlined
 
 ### Shared Reader Code
 
-The reader JS is a standalone module used by both the Go CLI (embedded at
-compile time) and the browser publisher (imported at build time). One
-source of truth.
+The reader JS is a standalone module used by the Go CLI (embedded at
+compile time), the browser publisher (imported at build time), the
+hosted service worker, and the local HTML reader. One source of truth.
 
-## 9. Collections
+## 11. Collections
 
 A collection is a directory with multiple encrypted files sharing one
 session key and one envelope.
@@ -536,24 +577,25 @@ session key and one envelope.
 $ latch ./chapters/ -t @readers.txt
 ```
 
-The CLI encrypts every file in the directory, generates a TOC for
-`index.html`, and writes the output.
-
 ### Updating Recipients
 
 Re-run `latch` with the same input and a new `-t` list. In v1, this
-re-encrypts everything (new session key, new envelope, new `.enc` files,
-new CID). This is simple but wasteful -- the two-layer encryption design
-means envelope-only rekeying is possible in principle (the `.enc` files
-would not change), but that requires the publisher to retain the session
-key from the original run. Envelope-only rekeying is a planned future
-improvement.
+re-encrypts everything (new session key, new `.enc` files, new CID).
+Envelope-only rekeying is a planned future improvement.
 
 ### Navigation
 
-Links between pages in a collection are normal `<a>` tags. The reader
-intercepts clicks, fetches the `.enc` version, decrypts, and renders.
-The URL hash updates to reflect the current page.
+On `latch.example`, links between pages are normal `<a>` tags. The
+service worker intercepts requests, detects `.enc` files, and decrypts
+transparently. The URL updates naturally:
+
+```
+latch.example/ipfs/bafyXYZ/chapter-1.html
+latch.example/ipfs/bafyXYZ/chapter-2.html
+```
+
+On raw gateways, the `index.html` reader handles navigation via the
+sandboxed iframe's postMessage bridge.
 
 ### Limitations (v1)
 
@@ -561,77 +603,37 @@ The URL hash updates to reflect the current page.
 - No incremental updates (adding a chapter = re-publish everything)
 - No ordering metadata beyond the TOC in `index.html`
 
-## 10. Hosting Server (Optional)
+## 12. Trust Model
 
-An optional thin server (could be another Cloudflare Worker, or the same
-one as the key directory) that makes clean URLs work.
+### Three Tiers
 
-It responds to any `/ipfs/*` path with the bootstrap HTML. The bootstrap
-reads `location.pathname`, fetches the right `.enc` file via the reader
-SPA, and loads the content.
+**Tier 1: Zero trust (local HTML reader).**
+The user opens their local reader file. Decryption is entirely local.
+No server contacted. Key is embedded in the file. IPFS content is
+fetched peer-to-peer via Helia and verified by CID.
 
-This means every URL is a valid entry point:
+**Tier 2: Trust the hosted origin (latch.example).**
+The user reads via `latch.example`. The service worker handles IPFS
+fetch and decryption. The age secret key is in IndexedDB on that
+origin. Trust requirements: the SW code is not tampered with. A
+compromised server could push a malicious SW update, but the old SW
+continues running until the browser checks for updates. Self-hosting
+the same codebase eliminates this risk.
 
-```
-https://reader.latch.example/ipfs/bafyCollectionCID/chapter-2.html
-```
-
-Without this server, users access content through a raw IPFS gateway using
-the hash URL form:
-
-```
-https://ipfs.io/ipfs/bafyCollectionCID/index.html#chapter-2.html
-```
-
-Both work. The hosting server is a UX convenience, not a requirement.
-
-## 11. Trust Model
-
-### Zero Third-Party Trust (Reading)
-
-Once the user has their age secret key and the encrypted content, decryption
-is entirely local. No server is contacted. No wallet is needed. The reader
-JS runs in the browser and uses Web Crypto.
-
-### Trust at Registration Time
-
-The key directory is trusted to correctly associate identifiers with public
-keys. A compromised directory could publish a wrong public key, giving the
-attacker access instead of the intended recipient. This is a one-time risk
-at publish time: after the envelope is created, it contains the actual
-public keys (not identifiers), so the directory is no longer in the loop.
+**Tier 3: Trust a raw IPFS gateway.**
+The user pastes their key into the `index.html` reader on a third-party
+gateway. The gateway sees the encrypted bytes but not the key or
+plaintext. However, a malicious `index.html` on the same gateway origin
+could read IndexedDB. Session keys should not be cached on shared
+gateways.
 
 ### Trust at Publish Time
 
 The publisher verifies PK Tokens from the directory against the OIDC
-provider's public JWKS keys. This proves:
+provider's public JWKS keys. This proves the identity-to-key binding
+without trusting the directory operator.
 
-- Google/GitHub really did authenticate the claimed identity
-- The age public key was bound to that identity during authentication
-- The directory operator cannot substitute a fake public key without
-  invalidating the PK Token
-
-The directory is a convenience layer for aggregation and caching. The
-trust anchor is the OIDC provider (Google, GitHub), not the directory
-operator. A compromised directory can deny service (refuse to store
-entries) but cannot forge identity-to-key bindings.
-
-**What PK Tokens do not cover:** A compromised OIDC account (e.g.
-someone hacks your Google account and re-registers with a new key).
-This is outside the threat model -- it is the same risk as any
-OAuth-based system.
-
-### Reader Origin Trust
-
-The `index.html` reader has access to the session key and decrypted content.
-A tampered reader could exfiltrate both. Mitigations:
-
-- Self-host the reader
-- Load from IPFS (content-addressed, tamper-evident)
-- The reader JS is embedded at publish time by the publisher, so the
-  publisher controls what code runs
-
-## 12. Security Considerations
+## 13. Security Considerations
 
 ### Protected Against
 
@@ -639,41 +641,24 @@ A tampered reader could exfiltrate both. Mitigations:
 - IPFS gateway operators see only ciphertext
 - Network observers see encrypted bytes
 - The key directory server never sees private keys
-- Malicious decrypted content: sandboxed iframe prevents access to
-  session keys, IndexedDB, and the reader's JS context
+- Malicious decrypted content: sandboxed iframe with CSP prevents
+  access to session keys, IndexedDB, and network requests
+- Directory poisoning: OpenPubKey PK Token verification ensures the
+  directory cannot forge identity-to-key bindings
+- Key phishing (hosted path): the age secret key never leaves
+  `latch.example`'s IndexedDB, is never displayed or pasted
 
 ### NOT Protected Against
 
-- Compromised reader origin (mitigated by content addressing on IPFS)
+- Compromised `latch.example` pushing a malicious SW update
+  (mitigated by self-hosting, and by SW update delay)
 - Browser-level attacks (extensions, compromised browsers)
 - Authorized readers sharing decrypted content (not a DRM system)
-- Key loss (no recovery in v1)
-- Directory poisoning (mitigated by OpenPubKey PK Token verification --
-  a compromised directory cannot forge identity-to-key bindings)
+- Key loss if browser data is cleared (mitigated by local HTML backup)
 - Forward secrecy (compromised key exposes all past content)
+- Compromised OIDC account (attacker could re-register a new key)
 
-## 13. Open Problems
-
-### Shared-origin IndexedDB exposure on public gateways
-
-Session keys cached in IndexedDB on a public IPFS gateway (e.g.
-`ipfs.io`) are readable by any other page served from that gateway.
-An attacker can publish a malicious CID whose `index.html` reads all
-IndexedDB entries for `ipfs.io`, exfiltrating cached session keys.
-
-The sandboxed iframe protects against malicious _content_ accessing
-IndexedDB, but a malicious `index.html` (a fake latch reader) on the
-same gateway origin could still read the cache.
-
-Possible mitigations:
-
-- Do not cache session keys on shared origins (detect known public
-  gateways, require key re-entry every time)
-- Only cache on origins the user explicitly trusts (self-hosted,
-  localhost)
-- Encrypt cached session keys with a key derived from the user's age
-  secret key (requires retaining a hash of the secret key for
-  verification)
+## 14. Open Problems
 
 ### OpenPubKey maturity
 
@@ -686,27 +671,42 @@ case but worth monitoring.
 
 Random 96-bit IVs are safe for document collections (birthday bound
 ~2^48). If envelope-only rekeying is added later, re-encrypting a file
-under the same session key requires a fresh IV. This must be enforced
-in any future rekeying implementation.
+under the same session key requires a fresh IV. This must be enforced.
 
-## 14. Not in v1
+### PK Token lifetime and key revocation
+
+PK Tokens persist in the directory after the underlying OIDC token
+expires. There is no revocation mechanism in v1. A user whose key is
+compromised cannot invalidate the old key without re-registering.
+Future work: a revoke endpoint, staleness detection based on OIDC
+`iat` timestamp, periodic re-attestation.
+
+### Service worker update security
+
+A compromised `latch.example` server can push a malicious service worker
+update. Browsers check for updates roughly every 24 hours. During this
+window, the old SW protects users. After that, the malicious SW could
+intercept decryption and exfiltrate session keys. Self-hosting is the
+real mitigation. Future work: signed SW bundles, update pinning.
+
+## 15. Not in v1
 
 - Multiple access tiers (free/paid/vip)
-- Service worker decryption (progressive enhancement for later)
 - Key recovery
-- Envelope-only re-keying (`latch rekey`)
-- Interactive access methods (OAuth popup, threshold decryption)
+- Envelope-only re-keying
+- Key revocation
 - IPNS for mutable content pointers
-- Passkey PRF extension support
+- Passkey PRF extension for key derivation (eliminates key storage)
 
-## 15. Dependencies
+## 16. Dependencies
 
-### Key Directory (Cloudflare Worker, TypeScript)
+### latch.example (Cloudflare Worker or self-hosted, TypeScript)
 
-- Cloudflare Workers runtime
-- D1 (Cloudflare SQLite) for storage
-- `age-encryption` npm package (client-side keypair generation)
-- OpenPubKey client library (client-side PK Token generation + GQ signing)
+- Cloudflare Workers runtime (or any JS server runtime)
+- D1 or equivalent SQLite for directory storage
+- `@helia/verified-fetch` for IPFS content retrieval in the SW
+- `age-encryption` npm package (client-side key operations)
+- OpenPubKey client library (PK Token generation + GQ signing)
 
 ### Go CLI
 
@@ -721,49 +721,52 @@ in any future rekeying implementation.
 - `age-encryption` npm package (~30KB minified)
 - Web Crypto API (built into browsers)
 
+### Local HTML Reader (additional)
+
+- `@helia/verified-fetch` (bundled into the HTML file)
+
 ### IPFS
 
 - Users' own IPFS tooling for pinning (kubo, filecoin-pin, etc.)
 
 ## Appendix: Design History
 
-This section records approaches that were tried and abandoned during the
-design process.
-
 ### v1: Wallet-based PKI (February 2026)
 
 The original latch design relied on Ethereum wallet addresses as PKI,
-with EIP-5630 (`eth_performECDH`) for browser-based decryption. As of
-early 2026, no wallet implements EIP-5630. The design also explored SSH
-key discovery (GitHub `.keys` endpoints), Keybase device keys, and
-Bluesky DID documents. See `README.md` for the full landscape analysis.
+with EIP-5630 (`eth_performECDH`) for browser-based decryption. No
+wallet ever implemented EIP-5630. See `README.md` for the full
+landscape analysis.
 
 ### v2 iteration 1: TLSNotary-style GQ proofs from Cloudflare Worker
 
-The first iteration of the key directory proposed generating GQ proofs
-(as used by TLSNotary/DECO) during OAuth callback on the Cloudflare
-Worker. This was infeasible: Workers run above TLS termination and
-cannot access session keys or handshake data needed for GQ proofs.
-Replaced with OpenPubKey's client-side approach, which piggybacks on
-standard OIDC tokens.
+Proposed generating GQ proofs during OAuth callback on the Cloudflare
+Worker. Infeasible: Workers run above TLS termination. Replaced with
+OpenPubKey's client-side approach.
 
-### v2 iteration 2: Service worker IPFS gateway with decryption layer
+### v2 iteration 2: SPA reader with no service worker
 
-An early v2 design forked the `ipfs/service-worker-gateway` project to
-add a decryption layer, enabling clean URLs and transparent subresource
-decryption. This was dropped in favor of a simpler SPA reader with no
-service worker dependency, to avoid conflicts with existing service
-workers on third-party gateways (e.g. inbrowser.link) and to maintain
-a single code path. Service worker integration remains a possible future
-enhancement.
+An early v2 design avoided service workers entirely, using a pure SPA
+reader with hash-based navigation. This worked but couldn't provide
+clean URLs or transparent subresource decryption. Replaced with the
+hosted gateway model where the service worker handles IPFS fetch and
+decryption, while the SPA reader remains as the raw-gateway fallback.
 
 ### v2 iteration 3: innerHTML rendering with data-enc-src rewriting
 
-Decrypted HTML was rendered via `innerHTML` into a div, with
-`<img src>` rewritten to `data-enc-src` at publish time to prevent
-premature fetching. Security review identified this as a critical XSS
-vector (malicious decrypted content could access session keys via
-IndexedDB). The rewriting was also incomplete (missed CSS `url()`,
+Decrypted HTML was rendered via `innerHTML` with `<img src>` rewritten
+to `data-enc-src` at publish time. Security review identified this as
+an XSS vector and the rewriting was incomplete (missed CSS `url()`,
 `<link>`, `<video poster>`, etc.). Replaced with sandboxed iframe
-rendering, which isolates content from the reader's JS context and
-eliminates the need for publish-time rewriting.
+rendering with CSP.
+
+### v2 iteration 4: Passkey-based key management
+
+Explored using WebAuthn passkeys with the PRF extension to derive age
+keys, eliminating key storage and paste-based input. The passkey would
+be bound to `keys.latch.example`, with a popup relay for cross-origin
+reading. Analysis showed that a compromised popup origin could use the
+passkey to decrypt content independently (the PRF output is available
+to the popup's JS). The hosted gateway model achieves similar UX
+(no key pasting, key stays in IndexedDB) with a simpler architecture.
+Passkey PRF remains a potential future enhancement.
