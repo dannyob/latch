@@ -93,17 +93,33 @@ Five components:
 
 ## 3. Key Directory (Cloudflare Worker + D1)
 
-### OAuth Flow
+### Registration Flow (OpenPubKey)
 
 1. User visits the key directory (e.g. `keys.latch.example`)
-2. Clicks "Sign in with Google" or "Sign in with GitHub"
-3. Cloudflare Worker handles the OAuth redirect dance
-4. On successful auth, the browser generates an X25519 keypair using
-   `age-encryption` JS
-5. Browser sends the public key to the Worker
-6. Worker stores the mapping in D1 (Cloudflare's SQLite)
-7. Browser displays the secret key: "Save this key. You will need it to
+2. Browser generates an X25519 keypair using `age-encryption` JS
+3. User clicks "Sign in with Google" or "Sign in with GitHub"
+4. Browser initiates the OIDC flow with `nonce = hash(age_public_key)`
+5. The OIDC provider (Google, GitHub) returns an ID Token signed with
+   its RSA key. The token contains the nonce, binding the provider's
+   signature to the user's age public key -- without the provider
+   knowing.
+6. Browser creates a PK Token (per OpenPubKey protocol):
+   a. Takes the OIDC ID Token
+   b. Replaces the provider's RSA signature with a GQ signature --
+      a zero-knowledge proof that the provider signed the token,
+      without revealing the actual signature (which could be replayed)
+   c. Adds a second signature using the user's age key, proving they
+      control the key committed to in the nonce
+7. Browser sends the PK Token + public key to the Cloudflare Worker
+8. Worker validates the PK Token (GQ signature against provider's JWKS,
+   nonce binding, email/username claim) and stores the entry in D1
+9. Browser displays the secret key: "Save this key. You will need it to
    read encrypted content. We do not store it and cannot recover it."
+
+**Key insight:** The Cloudflare Worker does not need access to TLS
+session internals. The proof is constructed entirely client-side using
+the standard OIDC token. The provider participates unknowingly through
+its normal OIDC signing.
 
 ### Identifiers
 
@@ -130,27 +146,19 @@ identities in the directory.
 ```json
 {
   "version": 1,
-  "exported": "2026-03-19T12:00:00Z",
+  "exported": "2026-03-20T12:00:00Z",
   "keys": {
     "alice@example.com": {
       "pubkey": "age1ql3z7hjy54...",
       "provider": "google",
       "registered": "2026-03-15T10:00:00Z",
-      "proof": {
-        "type": "gq",
-        "signature": "base64-encoded-gq-signature...",
-        "tls_cert_hash": "sha256:abcdef..."
-      }
+      "pk_token": "eyJhbGciOiJHUSIs..."
     },
     "github:dannyob": {
       "pubkey": "age1xyx9887...",
       "provider": "github",
       "registered": "2026-03-16T14:00:00Z",
-      "proof": {
-        "type": "gq",
-        "signature": "base64-encoded-gq-signature...",
-        "tls_cert_hash": "sha256:123456..."
-      }
+      "pk_token": "eyJhbGciOiJHUSIs..."
     }
   }
 }
@@ -159,44 +167,61 @@ identities in the directory.
 Regenerated on every key registration. The Go CLI downloads this and works
 offline.
 
-### GQ Signature Proofs
+### OpenPubKey PK Token Proofs
 
-Each directory entry includes a GQ signature proof (Guillou-Quisquater,
-as used by TLSNotary/DECO). The proof attests that the OAuth provider
-(Google, GitHub) authenticated this user during the session in which the
-public key was registered.
+Each directory entry includes an OpenPubKey PK Token. This is a modified
+OIDC ID Token where:
+
+1. The provider's RSA signature has been replaced with a GQ signature
+   (Guillou-Quisquater) -- a zero-knowledge proof that the provider
+   signed the token, without revealing the signature itself
+2. The OIDC `nonce` claim contains `hash(age_public_key)`, binding the
+   provider's attestation to the user's age key
+3. A second signature from the user's key proves possession
 
 **What the proof covers:**
 
-- The OAuth provider authenticated this identity (email or username)
-- The user submitted this public key during that authenticated session
-- The TLS certificate hash anchors the proof to a specific server cert
+- The OIDC provider (Google, GitHub) authenticated this identity
+- The user's age public key was committed to during that authentication
+  (via the nonce binding)
+- The user proved possession of the corresponding private key
 
 **What it does not cover:**
 
 - Whether the user still controls the private key
-- Whether the user's OAuth account has been compromised since registration
+- Whether the user's OIDC account has been compromised since registration
+- Key freshness (the OIDC token has a short expiry, but the PK Token
+  persists in the directory after that)
 
-**How it works:** During the OAuth callback, the Cloudflare Worker captures
-the TLS session data needed to construct a GQ signature proof. The proof
-is stored alongside the public key in D1 and included in the static
-snapshot.
+**Verification (by publisher):**
 
-**v1 status:** Proofs are generated and stored in the directory. The Go CLI
-and browser publisher do not yet verify them -- they are included in the
-data model so that verification can be added without changing the format.
-A future `--verify-proofs` flag on the CLI will check GQ signatures before
-encrypting.
+1. Decode the PK Token (JWT format)
+2. Fetch the provider's public JWKS (Google/GitHub publish these)
+3. Verify the GQ signature against the provider's RSA public key
+4. Check that `nonce == hash(pubkey)` -- confirms the pubkey is bound
+5. Check the identity claim (`email` for Google, `login` for GitHub)
+6. If all checks pass, the directory entry is trustworthy regardless of
+   whether the directory operator is honest
 
-Publishers who want to verify bindings out-of-band in v1 can compare the
-`age1...` public key directly with the recipient.
+**Why GQ instead of the raw OIDC signature:** The original OIDC signature
+could be replayed to impersonate the user at other services that accept
+OIDC tokens. The GQ signature proves the provider signed the token
+without revealing the signature, eliminating this replay risk.
+
+**Security note on timing side-channels:** OpenPubKey's GQ implementation
+migrated signing operations to `filippo.io/bigmod` (constant-time) in
+2023. The verification path still uses `math/big`, but verification only
+processes public inputs, so timing leaks are not exploitable. The
+project's umbrella crypto review (issue #11) remains open but the
+current state is adequate for our use case.
+
+**Reference:** https://github.com/openpubkey/openpubkey
 
 ### What This Service Does NOT Do
 
 - Store private keys
 - Store or serve content
-- Verify email beyond what the OAuth provider guarantees (but GQ proofs
-  make the OAuth attestation transferable and independently verifiable)
+- Need access to TLS session internals (proofs are client-generated)
 - Handle key recovery (not in v1)
 
 ## 4. Encryption
@@ -559,23 +584,20 @@ public keys (not identifiers), so the directory is no longer in the loop.
 
 ### Trust at Publish Time
 
-The publisher trusts `directory.json` to map identifiers to the right
-public keys. The directory includes GQ signature proofs that make the
-OAuth provider's attestation transferable: a publisher can verify that
-Google or GitHub really did authenticate the claimed identity during key
-registration, without trusting the directory operator.
+The publisher verifies PK Tokens from the directory against the OIDC
+provider's public JWKS keys. This proves:
 
-**With GQ proof verification (future):** The directory becomes a
-convenience layer for aggregation and caching. The trust anchor is the
-OAuth provider's TLS certificate, not the directory operator. A
-compromised directory cannot substitute a fake public key without
-invalidating the GQ proof.
+- Google/GitHub really did authenticate the claimed identity
+- The age public key was bound to that identity during authentication
+- The directory operator cannot substitute a fake public key without
+  invalidating the PK Token
 
-**Without GQ proof verification (v1):** The proofs are stored but not
-checked by the CLI. The directory is trusted infrastructure. Publishers
-who want stronger assurance can verify keys out-of-band.
+The directory is a convenience layer for aggregation and caching. The
+trust anchor is the OIDC provider (Google, GitHub), not the directory
+operator. A compromised directory can deny service (refuse to store
+entries) but cannot forge identity-to-key bindings.
 
-**What GQ proofs do not cover:** A compromised OAuth account (e.g.
+**What PK Tokens do not cover:** A compromised OIDC account (e.g.
 someone hacks your Google account and re-registers with a new key).
 This is outside the threat model -- it is the same risk as any
 OAuth-based system.
@@ -605,8 +627,8 @@ A tampered reader could exfiltrate both. Mitigations:
 - Browser-level attacks (extensions, compromised browsers)
 - Authorized readers sharing decrypted content (not a DRM system)
 - Key loss (no recovery in v1)
-- Directory poisoning (wrong pubkey published for a user -- mitigated
-  by GQ proofs once verification is implemented)
+- Directory poisoning (mitigated by OpenPubKey PK Token verification --
+  a compromised directory cannot forge identity-to-key bindings)
 - Forward secrecy (compromised key exposes all past content)
 
 ## 13. Open Problems
@@ -640,38 +662,18 @@ collections where one author is malicious.
 
 **Status:** Unsolved. Must be addressed before production use.
 
-### HIGH: GQ proofs cannot be generated from a Cloudflare Worker
+### RESOLVED: GQ proof generation
 
-The spec describes GQ signature proofs generated by the Cloudflare Worker
-during OAuth callback. This is architecturally infeasible:
+The original design proposed generating GQ proofs from the Cloudflare
+Worker, which was infeasible (Workers lack access to TLS session
+internals). Replaced with OpenPubKey's approach: GQ proofs are generated
+client-side from standard OIDC tokens. The provider participates
+unknowingly. See Section 3 for details.
 
-1. Cloudflare Workers do not have access to TLS session internals. They
-   run above TLS termination. The `fetch()` API does not expose handshake
-   data, session keys, or TLS transcripts.
-2. GQ proofs (as used by TLSNotary) require the TLS session key. In
-   TLSNotary, this is achieved through multi-party computation between
-   the client and a notary during the TLS handshake.
-3. The proof would need to be generated on the client side (browser),
-   not the server. This requires a fundamentally different architecture:
-   a TLSNotary browser extension or WASM-based MPC protocol.
-4. Even if the Worker could capture TLS data, the proof would attest
-   that Cloudflare's infrastructure talked to Google, not that a
-   specific user action occurred. The Worker could fabricate any
-   OAuth response.
-
-**Possible alternatives:**
-
-- Client-side TLSNotary (browser extension prototypes exist)
-- The directory operator signs each entry with a known key, and the
-  publisher decides whether to trust that operator (simpler, honest
-  about the trust model, actually buildable)
-- TOFU (trust on first use) key pinning in the CLI: remember the first
-  key seen for an identity, warn on change (the SSH model)
-
-**Status:** The GQ proof fields in `directory.json` are aspirational.
-The mechanism described in this spec cannot work as written. The data
-model is preserved so that a working proof mechanism can be slotted in
-later without format changes.
+**Remaining concern:** OpenPubKey's full cryptography review (issue #11)
+is still open. The signing path has been hardened (constant-time bigmod),
+the verification path operates on public inputs only. Adequate for our
+use case but worth monitoring.
 
 ### HIGH: Shared-origin IndexedDB exposure on public gateways
 
@@ -745,7 +747,6 @@ by CID or envelope hash.
 ## 14. Not in v1
 
 - Multiple access tiers (free/paid/vip)
-- GQ proof verification in the CLI (`--verify-proofs`)
 - Service worker decryption (progressive enhancement for later)
 - Key recovery
 - Envelope-only re-keying (`latch rekey`)
@@ -760,10 +761,12 @@ by CID or envelope hash.
 - Cloudflare Workers runtime
 - D1 (Cloudflare SQLite) for storage
 - `age-encryption` npm package (client-side keypair generation)
+- OpenPubKey client library (client-side PK Token generation + GQ signing)
 
 ### Go CLI
 
 - `filippo.io/age` -- reference age implementation
+- `github.com/openpubkey/openpubkey` -- PK Token verification + GQ
 - `crypto/aes`, `crypto/cipher` -- AES-256-GCM (standard library)
 - `net/http` -- directory API client (standard library)
 - `embed` -- reader JS embedding (standard library)
