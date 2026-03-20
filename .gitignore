@@ -1,1 +1,12 @@
 .worktrees/
+.env
+cmd/latch/latch
+worker/node_modules/
+worker/dist/
+worker/.wrangler/
+*.age
+server.key
+server.pub
+test-content/
+test-output/
+output/
