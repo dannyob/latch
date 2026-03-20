@@ -133,10 +133,24 @@ identities in the directory.
   "exported": "2026-03-19T12:00:00Z",
   "keys": {
     "alice@example.com": {
-      "pubkey": "age1ql3z7hjy54..."
+      "pubkey": "age1ql3z7hjy54...",
+      "provider": "google",
+      "registered": "2026-03-15T10:00:00Z",
+      "proof": {
+        "type": "gq",
+        "signature": "base64-encoded-gq-signature...",
+        "tls_cert_hash": "sha256:abcdef..."
+      }
     },
     "github:dannyob": {
-      "pubkey": "age1xyx9887..."
+      "pubkey": "age1xyx9887...",
+      "provider": "github",
+      "registered": "2026-03-16T14:00:00Z",
+      "proof": {
+        "type": "gq",
+        "signature": "base64-encoded-gq-signature...",
+        "tls_cert_hash": "sha256:123456..."
+      }
     }
   }
 }
@@ -145,11 +159,44 @@ identities in the directory.
 Regenerated on every key registration. The Go CLI downloads this and works
 offline.
 
+### GQ Signature Proofs
+
+Each directory entry includes a GQ signature proof (Guillou-Quisquater,
+as used by TLSNotary/DECO). The proof attests that the OAuth provider
+(Google, GitHub) authenticated this user during the session in which the
+public key was registered.
+
+**What the proof covers:**
+
+- The OAuth provider authenticated this identity (email or username)
+- The user submitted this public key during that authenticated session
+- The TLS certificate hash anchors the proof to a specific server cert
+
+**What it does not cover:**
+
+- Whether the user still controls the private key
+- Whether the user's OAuth account has been compromised since registration
+
+**How it works:** During the OAuth callback, the Cloudflare Worker captures
+the TLS session data needed to construct a GQ signature proof. The proof
+is stored alongside the public key in D1 and included in the static
+snapshot.
+
+**v1 status:** Proofs are generated and stored in the directory. The Go CLI
+and browser publisher do not yet verify them -- they are included in the
+data model so that verification can be added without changing the format.
+A future `--verify-proofs` flag on the CLI will check GQ signatures before
+encrypting.
+
+Publishers who want to verify bindings out-of-band in v1 can compare the
+`age1...` public key directly with the recipient.
+
 ### What This Service Does NOT Do
 
 - Store private keys
 - Store or serve content
-- Verify email beyond what the OAuth provider guarantees
+- Verify email beyond what the OAuth provider guarantees (but GQ proofs
+  make the OAuth attestation transferable and independently verifiable)
 - Handle key recovery (not in v1)
 
 ## 4. Encryption
@@ -513,22 +560,25 @@ public keys (not identifiers), so the directory is no longer in the loop.
 ### Trust at Publish Time
 
 The publisher trusts `directory.json` to map identifiers to the right
-public keys. Fetching keys over HTTPS mitigates network-level tampering,
-but does not protect against a compromised directory server silently
-replacing public keys.
+public keys. The directory includes GQ signature proofs that make the
+OAuth provider's attestation transferable: a publisher can verify that
+Google or GitHub really did authenticate the claimed identity during key
+registration, without trusting the directory operator.
 
-v1 has no key transparency or signing mechanism. The directory is trusted
-infrastructure. Mitigations for the cautious:
+**With GQ proof verification (future):** The directory becomes a
+convenience layer for aggregation and caching. The trust anchor is the
+OAuth provider's TLS certificate, not the directory operator. A
+compromised directory cannot substitute a fake public key without
+invalidating the GQ proof.
 
-- Publishers can verify keys out-of-band (ask the recipient for their
-  `age1...` public key directly and compare)
-- The static snapshot could be signed by the directory operator in a
-  future version
-- A key transparency log (similar to Certificate Transparency) could
-  allow users to audit that their published key has not been changed
+**Without GQ proof verification (v1):** The proofs are stored but not
+checked by the CLI. The directory is trusted infrastructure. Publishers
+who want stronger assurance can verify keys out-of-band.
 
-These are not in v1, but the threat should be understood: a compromised
-directory can silently redirect access to an attacker.
+**What GQ proofs do not cover:** A compromised OAuth account (e.g.
+someone hacks your Google account and re-registers with a new key).
+This is outside the threat model -- it is the same risk as any
+OAuth-based system.
 
 ### Reader Origin Trust
 
@@ -555,12 +605,14 @@ A tampered reader could exfiltrate both. Mitigations:
 - Browser-level attacks (extensions, compromised browsers)
 - Authorized readers sharing decrypted content (not a DRM system)
 - Key loss (no recovery in v1)
-- Directory poisoning (wrong pubkey published for a user)
+- Directory poisoning (wrong pubkey published for a user -- mitigated
+  by GQ proofs once verification is implemented)
 - Forward secrecy (compromised key exposes all past content)
 
 ## 13. Not in v1
 
 - Multiple access tiers (free/paid/vip)
+- GQ proof verification in the CLI (`--verify-proofs`)
 - Service worker decryption (progressive enhancement for later)
 - Key recovery
 - Envelope-only re-keying (`latch rekey`)
