@@ -1,0 +1,130 @@
+import { createVerifiedFetch } from '@helia/verified-fetch';
+import ageInit from 'age-encryption';
+
+let verifiedFetch = null;
+let ageLib = null;
+
+async function getVerifiedFetch() {
+  if (!verifiedFetch) {
+    verifiedFetch = await createVerifiedFetch();
+  }
+  return verifiedFetch;
+}
+
+async function getAge() {
+  if (!ageLib) {
+    ageLib = await ageInit();
+  }
+  return ageLib;
+}
+
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
+
+self.addEventListener('fetch', (event) => {
+  const url = new URL(event.request.url);
+  if (!url.pathname.startsWith('/ipfs/')) return;
+  event.respondWith(handleIpfsRequest(url.pathname));
+});
+
+async function handleIpfsRequest(pathname) {
+  try {
+    const ageKey = await getAgeKey();
+
+    // Try .age variant first
+    const agePath = pathname + '.age';
+    const vf = await getVerifiedFetch();
+
+    let resp = await tryFetch(vf, agePath);
+    if (resp && ageKey) {
+      const encrypted = new Uint8Array(await resp.arrayBuffer());
+      const age = await getAge();
+      const decrypter = new age.Decrypter();
+      decrypter.addIdentity(ageKey);
+      const decrypted = await decrypter.decrypt(encrypted, 'uint8array');
+      const contentType = mimeFromPath(pathname);
+      return new Response(decrypted, {
+        headers: {
+          'Content-Type': contentType,
+          'X-Latch-Decrypted': 'true',
+        },
+      });
+    }
+
+    // Fall back to literal path
+    resp = await tryFetch(vf, pathname);
+    if (resp) {
+      const contentType = mimeFromPath(pathname);
+      if (contentType === 'text/html' || contentType === 'image/svg+xml') {
+        return new Response(await resp.text(), {
+          headers: {
+            'Content-Type': contentType,
+            'X-Latch-Sandbox': 'true',
+          },
+        });
+      }
+      return new Response(resp.body, {
+        headers: { 'Content-Type': contentType },
+      });
+    }
+
+    if (!ageKey) {
+      return new Response('<!-- login-required -->', {
+        status: 401,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    }
+
+    return new Response('Not found', { status: 404 });
+  } catch (err) {
+    return new Response('Error: ' + err.message, { status: 500 });
+  }
+}
+
+async function tryFetch(vf, ipfsPath) {
+  try {
+    const resp = await vf('ipfs:/' + ipfsPath);
+    if (resp.ok) return resp;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function getAgeKey() {
+  return new Promise((resolve) => {
+    const req = indexedDB.open('latch', 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('keys')) db.createObjectStore('keys');
+      if (!db.objectStoreNames.contains('user_keys')) db.createObjectStore('user_keys');
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction('keys', 'readonly');
+      const get = tx.objectStore('keys').get('group');
+      get.onsuccess = () => resolve(get.result || null);
+      get.onerror = () => resolve(null);
+    };
+    req.onerror = () => resolve(null);
+  });
+}
+
+function mimeFromPath(path) {
+  const ext = path.split('.').pop().toLowerCase();
+  const types = {
+    html: 'text/html',
+    htm: 'text/html',
+    css: 'text/css',
+    js: 'application/javascript',
+    json: 'application/json',
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    gif: 'image/gif',
+    svg: 'image/svg+xml',
+    webp: 'image/webp',
+    pdf: 'application/pdf',
+  };
+  return types[ext] || 'application/octet-stream';
+}

@@ -8,13 +8,14 @@
     "build:sw": "esbuild static/sw-src.js --bundle --outfile=static/sw.js --format=esm --platform=browser"
   },
   "devDependencies": {
-    "wrangler": "^4",
-    "vitest": "^3",
     "@cloudflare/workers-types": "^4",
+    "esbuild": "^0.25",
     "typescript": "^5",
-    "esbuild": "^0.25"
+    "vitest": "^3",
+    "wrangler": "^4"
   },
   "dependencies": {
+    "@helia/verified-fetch": "^7.0.4",
     "age-encryption": "^0.1"
   }
 }
