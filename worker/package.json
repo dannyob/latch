@@ -5,7 +5,8 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "test": "vitest",
-    "build:sw": "esbuild static/sw-src.js --bundle --outfile=static/sw.js --format=esm --platform=browser"
+    "build:sw": "esbuild static/sw-src.js --bundle --outfile=static/sw.js --format=esm --platform=browser",
+    "postinstall": "node -e \"const fs=require('fs'),p=require('path'),src=p.join('node_modules','libsodium-sumo','dist','modules-sumo','libsodium-sumo.mjs'),dst=p.join('node_modules','libsodium-wrappers-sumo','dist','modules-sumo-esm','libsodium-sumo.mjs');if(fs.existsSync(src)&&!fs.existsSync(dst)){fs.mkdirSync(p.dirname(dst),{recursive:true});fs.symlinkSync(p.resolve(src),dst)}\""
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4",
