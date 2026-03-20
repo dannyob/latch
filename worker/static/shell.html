@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Latch</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 40em; margin: 2em auto; padding: 0 1em; }
+    #login { text-align: center; margin-top: 4em; }
+    #login a { display: inline-block; padding: 0.75em 1.5em; margin: 0.5em; border: 1px solid #ccc; border-radius: 4px; text-decoration: none; color: #333; }
+    #login a:hover { background: #f0f0f0; }
+    #content-frame { width: 100%; border: none; min-height: 80vh; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div id="login" class="hidden">
+    <h1>Latch</h1>
+    <p>Log in to read encrypted content.</p>
+    <a href="/auth/google">Sign in with Google</a>
+    <a href="/auth/github">Sign in with GitHub</a>
+  </div>
+  <div id="reader" class="hidden">
+    <iframe id="content-frame" sandbox="allow-scripts"></iframe>
+  </div>
+  <div id="loading">Loading...</div>
+
+  <script>
+  (async function() {
+    if ('serviceWorker' in navigator) {
+      await navigator.serviceWorker.register('/sw.js');
+      await navigator.serviceWorker.ready;
+    }
+
+    var db = await openDb();
+    var key = await getKey(db, 'group');
+
+    var loadingEl = document.getElementById('loading');
+    var loginEl = document.getElementById('login');
+    var readerEl = document.getElementById('reader');
+
+    if (!key) {
+      loadingEl.classList.add('hidden');
+      loginEl.classList.remove('hidden');
+      return;
+    }
+
+    loadingEl.classList.add('hidden');
+    readerEl.classList.remove('hidden');
+
+    var currentPath = window.location.pathname;
+    if (currentPath.startsWith('/ipfs/')) {
+      loadContent(currentPath);
+    }
+
+    window.addEventListener('message', async function(e) {
+      if (e.origin !== 'null') return;
+      var msg = e.data;
+      if (!msg || !msg.type) return;
+
+      if (msg.type === 'navigate') {
+        if (!validatePath(msg.href)) return;
+        var newPath = resolvePath(currentPath, msg.href);
+        currentPath = newPath;
+        history.pushState(null, '', newPath);
+        loadContent(newPath);
+      } else if (msg.type === 'resource') {
+        if (!validatePath(msg.src)) return;
+        var resourcePath = resolvePath(currentPath, msg.src);
+        var resp = await fetch(resourcePath);
+        var blob = await resp.blob();
+        var blobUrl = URL.createObjectURL(blob);
+        document.getElementById('content-frame').contentWindow.postMessage(
+          { type: 'resource-response', src: msg.src, blobUrl: blobUrl }, '*'
+        );
+      } else if (msg.type === 'external') {
+        window.open(msg.href, '_blank', 'noopener');
+      }
+    });
+
+    window.addEventListener('popstate', function() {
+      if (window.location.pathname.startsWith('/ipfs/')) {
+        currentPath = window.location.pathname;
+        loadContent(currentPath);
+      }
+    });
+
+    async function loadContent(contentPath) {
+      var resp = await fetch(contentPath);
+      if (!resp.ok) {
+        setIframeContent('<h1>Not found</h1>');
+        return;
+      }
+      var contentType = resp.headers.get('Content-Type') || '';
+      if (contentType.includes('text/html') || contentType.includes('image/svg+xml')) {
+        var html = await resp.text();
+        setIframeContent(html);
+      }
+    }
+
+    function setIframeContent(html) {
+      var csp = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src blob:">';
+      var bridgeCode = bridgeScript();
+      var bridge = '<script>' + bridgeCode + '<\/script>';
+      var frame = document.getElementById('content-frame');
+      frame.srcdoc = csp + bridge + html;
+    }
+
+    function validatePath(p) {
+      if (!p || typeof p !== 'string') return false;
+      var decoded = decodeURIComponent(p);
+      if (/\.\./.test(decoded)) return false;
+      if (decoded.startsWith('//')) return false;
+      if (/^[a-z]+:/i.test(decoded)) return false;
+      if (/[\x00\\]/.test(decoded)) return false;
+      return /^[a-zA-Z0-9_\-./]+$/.test(decoded);
+    }
+
+    function resolvePath(base, relative) {
+      if (relative.startsWith('/')) return relative;
+      var baseParts = base.split('/').slice(0, -1);
+      return baseParts.join('/') + '/' + relative;
+    }
+
+    function bridgeScript() {
+      return "document.addEventListener('click',function(e){var a=e.target.closest('a');if(!a)return;var href=a.getAttribute('href');if(!href)return;e.preventDefault();if(href.startsWith('http://')||href.startsWith('https://')){parent.postMessage({type:'external',href:href},'*')}else{parent.postMessage({type:'navigate',href:href},'*')}});document.addEventListener('DOMContentLoaded',function(){document.querySelectorAll('img').forEach(function(img){var src=img.getAttribute('src');if(src&&!src.startsWith('data:')&&!src.startsWith('blob:')&&!src.startsWith('http')){img.setAttribute('data-latch-src',src);img.removeAttribute('src');parent.postMessage({type:'resource',src:src},'*')}})});window.addEventListener('message',function(e){if(!e.data||e.data.type!=='resource-response')return;var imgs=document.querySelectorAll('img[data-latch-src=\"'+e.data.src+'\"]');imgs.forEach(function(img){img.src=e.data.blobUrl})});";
+    }
+
+    function openDb() {
+      return new Promise(function(resolve, reject) {
+        var req = indexedDB.open('latch', 1);
+        req.onupgradeneeded = function() {
+          var db = req.result;
+          if (!db.objectStoreNames.contains('keys')) db.createObjectStore('keys');
+          if (!db.objectStoreNames.contains('user_keys')) db.createObjectStore('user_keys');
+        };
+        req.onsuccess = function() { resolve(req.result); };
+        req.onerror = function() { reject(req.error); };
+      });
+    }
+
+    function getKey(db, name) {
+      return new Promise(function(resolve, reject) {
+        var tx = db.transaction('keys', 'readonly');
+        var r = tx.objectStore('keys').get(name);
+        r.onsuccess = function() { resolve(r.result); };
+        r.onerror = function() { reject(r.error); };
+      });
+    }
+  })();
+  </script>
+</body>
+</html>
