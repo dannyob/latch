@@ -317,14 +317,15 @@ index.html loads
   |
   +-- Fetch target .enc file, decrypt with AES-GCM
   |
-  +-- Render decrypted HTML into #content div
+  +-- Render decrypted HTML into sandboxed iframe
+  |   (srcdoc, no allow-same-origin -- content cannot access
+  |    the parent frame's IndexedDB, JS context, or session keys)
   |
-  +-- Walk rendered DOM:
-  |   +-- <a href="./chapter-3.html"> -> rewrite to click handler
-  |   |   (fetch .enc, decrypt, render, update location.hash)
-  |   +-- <img data-enc-src="./photo.png"> -> fetch .enc,
-  |   |   decrypt, create blob URL, set src
-  |   +-- other subresources similarly
+  +-- Iframe content communicates with parent via postMessage:
+  |   +-- Link clicks: iframe posts {type: 'navigate', href: '...'}
+  |   |   Parent fetches .enc, decrypts, updates iframe srcdoc
+  |   +-- Encrypted subresources: iframe posts {type: 'resource', src: '...'}
+  |       Parent fetches .enc, decrypts, posts back blob URL
   |
   +-- Done. Navigation is SPA-style from here.
 ```
@@ -345,17 +346,34 @@ Clean paths like `/ipfs/bafyCollectionCID/chapter-2.html` also work if
 loaded through a hosting server that returns the bootstrap for all paths
 (see Section 8). On a raw IPFS gateway, use the hash form.
 
-### Subresource Handling
+### Content Isolation (Sandboxed Iframe)
 
-The publish tool rewrites subresource references in HTML:
+Decrypted HTML is rendered in an `<iframe>` with the `sandbox` attribute
+but WITHOUT `allow-same-origin`. This means:
 
-- `<img src="photo.png">` becomes `<img data-enc-src="photo.png">`
-- `<a href="chapter-2.html">` left as-is (reader intercepts clicks)
-- External links (`https://...`) left as-is
+- Content cannot access the parent frame's IndexedDB or session keys
+- Content cannot run scripts that reach the reader's JS context
+- A compromised publisher's HTML cannot exfiltrate keys
+- CSS, images, and other subresources inside the iframe cannot trigger
+  fetches to the network (the iframe has no origin)
 
-The reader, after decrypting and rendering HTML, walks the DOM and handles
-`data-enc-src` attributes: fetch the `.enc` version, decrypt, create a blob
-URL, set the real `src`.
+The iframe uses `srcdoc` to receive decrypted HTML. Subresources and
+navigation are handled via `postMessage` between the iframe and the
+parent:
+
+- **Links:** The publish tool injects a small script into the decrypted
+  HTML that intercepts link clicks and posts `{type: 'navigate', href}`
+  to the parent. The parent fetches the `.enc` file, decrypts, and
+  updates the iframe's `srcdoc`.
+- **Images and other resources:** The injected script rewrites resource
+  URLs to placeholders, posts `{type: 'resource', src}` to the parent,
+  and the parent responds with a blob URL after decryption. The script
+  replaces the placeholder with the blob URL.
+- **External links** (`https://...`) open in a new tab directly.
+
+This eliminates the need for `data-enc-src` rewriting at publish time.
+The publish tool leaves HTML unchanged; the reader handles everything
+at render time via the iframe's injected script.
 
 ### What index.html Contains
 
@@ -385,10 +403,11 @@ array. The `version` field allows future readers to detect format changes.
 
 ### Session Key Caching
 
-The session key is cached in IndexedDB, which is scoped to the origin.
-A user who reads a document on `ipfs.io` will need to re-enter their key
-if they open the same CID on `dweb.link`. This is expected: the age secret
-key lives in a file the user controls, and pasting it again is quick.
+The session key is cached in IndexedDB, keyed by the SHA-256 hash of
+`envelope.age`. This ensures different documents on the same origin
+do not collide. IndexedDB is origin-scoped, so a user who reads a
+document on `ipfs.io` will need to re-enter their age secret key if
+they open the same CID on `dweb.link`.
 
 The reader always looks for `./envelope.age` relative to `index.html`.
 
@@ -454,14 +473,14 @@ age1ql3z7hjy54...
 1. Fetch the directory (download `directory.json` or query the API) to
    resolve identifiers to age public keys. Bare `age1...` keys are used
    directly.
-2. Generate a random 256-bit AES session key.
+2. Generate a random 256-bit AES session key. IVs for each file MUST
+   come from `crypto.getRandomValues()` (browser) or `crypto/rand` (Go).
 3. Encrypt each input file with AES-256-GCM. Write as `<name>.enc`.
-4. Rewrite HTML subresource references (`src` -> `data-enc-src`).
-5. Build the age envelope. Encrypt the session key to all recipients
+4. Build the age envelope. Encrypt the session key to all recipients
    using `filippo.io/age`. Write as `envelope.age`.
-6. Generate `index.html` with the reader SPA inlined. For collections,
+5. Generate `index.html` with the reader SPA inlined. For collections,
    include a table of contents derived from the input files.
-7. Write the output directory.
+6. Write the output directory.
 
 The Go binary ships with the reader JS embedded via Go's `embed` package.
 
@@ -620,6 +639,8 @@ A tampered reader could exfiltrate both. Mitigations:
 - IPFS gateway operators see only ciphertext
 - Network observers see encrypted bytes
 - The key directory server never sees private keys
+- Malicious decrypted content: sandboxed iframe prevents access to
+  session keys, IndexedDB, and the reader's JS context
 
 ### NOT Protected Against
 
@@ -633,116 +654,40 @@ A tampered reader could exfiltrate both. Mitigations:
 
 ## 13. Open Problems
 
-This design was reviewed for security and consistency. Several problems
-were identified that are not yet resolved. They are recorded here honestly
-so future work can address them.
-
-### CRITICAL: XSS via decrypted HTML rendering
-
-The reader renders decrypted HTML into the page via `innerHTML`. This
-means any executable content in the decrypted HTML (script tags, event
-handlers like `onerror`, iframes) runs in the reader's origin context
-with access to:
-
-- The session key in IndexedDB
-- Any other cached keys for that origin
-- The ability to exfiltrate decrypted content
-
-The threat model assumes the publisher is trusted, but this breaks down
-if a publisher's build pipeline is compromised, or in multi-author
-collections where one author is malicious.
-
-**Possible mitigations:**
-
-- Sanitize decrypted HTML with DOMPurify before rendering
-- Render in a sandboxed `<iframe srcdoc="...">` without `allow-same-origin`,
-  isolating the content from the reader's IndexedDB and JS context
-- Both have tradeoffs: DOMPurify may strip legitimate content; sandboxed
-  iframes complicate the SPA navigation model
-
-**Status:** Unsolved. Must be addressed before production use.
-
-### RESOLVED: GQ proof generation
-
-The original design proposed generating GQ proofs from the Cloudflare
-Worker, which was infeasible (Workers lack access to TLS session
-internals). Replaced with OpenPubKey's approach: GQ proofs are generated
-client-side from standard OIDC tokens. The provider participates
-unknowingly. See Section 3 for details.
-
-**Remaining concern:** OpenPubKey's full cryptography review (issue #11)
-is still open. The signing path has been hardened (constant-time bigmod),
-the verification path operates on public inputs only. Adequate for our
-use case but worth monitoring.
-
-### HIGH: Shared-origin IndexedDB exposure on public gateways
+### Shared-origin IndexedDB exposure on public gateways
 
 Session keys cached in IndexedDB on a public IPFS gateway (e.g.
 `ipfs.io`) are readable by any other page served from that gateway.
 An attacker can publish a malicious CID whose `index.html` reads all
-IndexedDB entries for `ipfs.io`, exfiltrating cached session keys for
-every document the victim has read on that gateway.
+IndexedDB entries for `ipfs.io`, exfiltrating cached session keys.
 
-**Possible mitigations:**
+The sandboxed iframe protects against malicious _content_ accessing
+IndexedDB, but a malicious `index.html` (a fake latch reader) on the
+same gateway origin could still read the cache.
 
-- Encrypt IndexedDB values with a key derived from the user's age
-  secret key (but the secret key is not retained after envelope
-  decryption)
-- Do not cache session keys on shared origins (require key re-entry
-  every time on `ipfs.io`, only cache on self-hosted origins)
-- Warn users to prefer self-hosted or localhost reader instances
+Possible mitigations:
 
-**Status:** Unsolved. The design as written is unsafe on shared IPFS
-gateways.
+- Do not cache session keys on shared origins (detect known public
+  gateways, require key re-entry every time)
+- Only cache on origins the user explicitly trusts (self-hosted,
+  localhost)
+- Encrypt cached session keys with a key derived from the user's age
+  secret key (requires retaining a hash of the secret key for
+  verification)
 
-### MEDIUM: Subresource rewriting is incomplete
+### OpenPubKey maturity
 
-The `data-enc-src` rewrite covers `<img src>` but not other resource
-loading vectors:
+OpenPubKey's umbrella cryptography review (issue #11) remains open.
+The signing path has been hardened (constant-time bigmod), and the
+verification path only processes public inputs. Adequate for our use
+case but worth monitoring.
 
-- `<link rel="stylesheet" href="style.css">` — fetched before JS runs
-- `<video poster="thumb.png">` — poster attribute triggers fetch
-- CSS `url()` in inline `<style>` blocks — fetched on parse
-- `<source src="audio.mp3">` in `<audio>`/`<video>`
+### AES-GCM nonce reuse under rekeying
 
-On an IPFS gateway, these fetch the `.enc` file as raw bytes (garbage,
-not a security hole per se). The real risk is information leakage: the
-fetch requests reveal the existence and filenames of encrypted resources
-to the gateway operator.
-
-**Possible mitigations:**
-
-- Rewrite all resource-loading attributes, not just `src`
-- Inline CSS `url()` references as data URIs after decryption
-- Accept that some resource types need the sandboxed iframe approach
-  (which prevents premature fetching entirely)
-
-**Status:** Partially addressed. Needs a comprehensive list of
-resource-loading vectors to rewrite.
-
-### MEDIUM: AES-GCM nonce uniqueness
-
-The spec uses random 96-bit IVs with a single session key shared across
-a collection. AES-GCM is catastrophically broken on nonce reuse. With
-random IVs, the birthday bound is ~2^48 encryptions, which is safe for
-document collections. However:
-
-- The spec does not mandate that IVs come from `crypto.getRandomValues()`
-- If envelope-only rekeying is added later, re-encrypting a file under
-  the same session key requires a fresh IV, and this must be enforced
-
-**Status:** Safe in practice for v1 (small collections, random IVs).
-Should be explicitly specified.
-
-### MEDIUM: IndexedDB cache not keyed by document
-
-The spec says session keys are cached in IndexedDB but does not specify
-the cache key. If keyed only by origin, reading Document A on `ipfs.io`
-would cache its session key, and opening Document B on the same origin
-would find a cached key that fails to decrypt. The cache must be keyed
-by CID or envelope hash.
-
-**Status:** Implementation detail, but must be resolved.
+Random 96-bit IVs are safe for document collections (birthday bound
+~2^48). If envelope-only rekeying is added later, re-encrypting a file
+under the same session key requires a fresh IV. This must be enforced
+in any future rekeying implementation.
 
 ## 14. Not in v1
 
@@ -779,3 +724,46 @@ by CID or envelope hash.
 ### IPFS
 
 - Users' own IPFS tooling for pinning (kubo, filecoin-pin, etc.)
+
+## Appendix: Design History
+
+This section records approaches that were tried and abandoned during the
+design process.
+
+### v1: Wallet-based PKI (February 2026)
+
+The original latch design relied on Ethereum wallet addresses as PKI,
+with EIP-5630 (`eth_performECDH`) for browser-based decryption. As of
+early 2026, no wallet implements EIP-5630. The design also explored SSH
+key discovery (GitHub `.keys` endpoints), Keybase device keys, and
+Bluesky DID documents. See `README.md` for the full landscape analysis.
+
+### v2 iteration 1: TLSNotary-style GQ proofs from Cloudflare Worker
+
+The first iteration of the key directory proposed generating GQ proofs
+(as used by TLSNotary/DECO) during OAuth callback on the Cloudflare
+Worker. This was infeasible: Workers run above TLS termination and
+cannot access session keys or handshake data needed for GQ proofs.
+Replaced with OpenPubKey's client-side approach, which piggybacks on
+standard OIDC tokens.
+
+### v2 iteration 2: Service worker IPFS gateway with decryption layer
+
+An early v2 design forked the `ipfs/service-worker-gateway` project to
+add a decryption layer, enabling clean URLs and transparent subresource
+decryption. This was dropped in favor of a simpler SPA reader with no
+service worker dependency, to avoid conflicts with existing service
+workers on third-party gateways (e.g. inbrowser.link) and to maintain
+a single code path. Service worker integration remains a possible future
+enhancement.
+
+### v2 iteration 3: innerHTML rendering with data-enc-src rewriting
+
+Decrypted HTML was rendered via `innerHTML` into a div, with
+`<img src>` rewritten to `data-enc-src` at publish time to prevent
+premature fetching. Security review identified this as a critical XSS
+vector (malicious decrypted content could access session keys via
+IndexedDB). The rewriting was also incomplete (missed CSS `url()`,
+`<link>`, `<video poster>`, etc.). Replaced with sandboxed iframe
+rendering, which isolates content from the reader's JS context and
+eliminates the need for publish-time rewriting.
