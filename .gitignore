@@ -3,7 +3,11 @@
 cmd/latch/latch
 worker/node_modules/
 worker/dist/
+worker/static/sw.js
+worker/static/sw-*.js
+worker/static/sw-build/
 worker/.wrangler/
+worker/.dev.vars
 *.age
 server.key
 server.pub

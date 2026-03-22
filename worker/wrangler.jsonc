@@ -10,7 +10,7 @@
     {
       "binding": "DB",
       "database_name": "latch-db",
-      "database_id": ""
+      "database_id": "local-dev-placeholder"
     }
   ]
 }
