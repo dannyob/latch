@@ -6,9 +6,10 @@ let ageLib = null;
 
 async function getVerifiedFetch() {
   if (!verifiedFetch) {
-    verifiedFetch = await createVerifiedFetch({
-      gateways: ['http://127.0.0.1:8080', 'https://trustless-gateway.link'],
-    });
+    const gateways = self.location.hostname === 'localhost' || self.location.hostname === '127.0.0.1'
+      ? ['http://127.0.0.1:8080', 'https://trustless-gateway.link']
+      : ['https://trustless-gateway.link', 'https://dweb.link'];
+    verifiedFetch = await createVerifiedFetch({ gateways });
   }
   return verifiedFetch;
 }
