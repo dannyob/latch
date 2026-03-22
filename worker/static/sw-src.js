@@ -6,7 +6,9 @@ let ageLib = null;
 
 async function getVerifiedFetch() {
   if (!verifiedFetch) {
-    verifiedFetch = await createVerifiedFetch();
+    verifiedFetch = await createVerifiedFetch({
+      gateways: ['http://127.0.0.1:8080', 'https://trustless-gateway.link'],
+    });
   }
   return verifiedFetch;
 }
@@ -83,7 +85,9 @@ async function handleIpfsRequest(pathname) {
 
 async function tryFetch(vf, ipfsPath) {
   try {
-    const resp = await vf('ipfs:/' + ipfsPath);
+    // ipfsPath is like /ipfs/bafyXYZ/file.html — strip the /ipfs/ prefix
+    const cleanPath = ipfsPath.replace(/^\/ipfs\//, '');
+    const resp = await vf('ipfs://' + cleanPath);
     if (resp.ok) return resp;
     return null;
   } catch {

@@ -22,7 +22,8 @@ worker/node_modules: worker/package.json
 	cd worker && npm install
 
 build-sw: worker/node_modules
-	cd worker && npx esbuild static/sw-src.js --bundle --outfile=static/sw.js --format=esm --platform=browser
+	cd worker && npx esbuild static/sw-src.js --bundle --outfile=static/sw.js --format=iife --platform=browser \
+		--conditions=require
 
 dev-worker: worker/node_modules
 	cd worker && npx wrangler dev
@@ -37,7 +38,8 @@ init-db:
 
 keygen:
 	@echo "Generating server keypair..."
-	@age-keygen 2>server.key | tee server.pub
+	@age-keygen 2>/dev/null >server.key
+	@grep 'public key' server.key | sed 's/.*: //' > server.pub
 	@echo "Public key saved to server.pub"
 	@echo "Secret key saved to server.key (keep this safe)"
 
