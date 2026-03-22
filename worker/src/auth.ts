@@ -44,7 +44,10 @@ export async function handleAuth(
   const state = crypto.randomUUID();
   const codeVerifier = crypto.randomUUID() + crypto.randomUUID();
 
-  const stateData = JSON.stringify({ provider, codeVerifier, state });
+  const rawReturn = url.searchParams.get('return') || '/';
+  // Only allow local paths starting with / to prevent open redirects
+  const returnPath = rawReturn.startsWith('/') && !rawReturn.startsWith('//') ? rawReturn : '/';
+  const stateData = JSON.stringify({ provider, codeVerifier, state, returnPath });
   const encoded = btoa(stateData);
 
   let authUrl: string;
@@ -82,7 +85,7 @@ export async function handleAuthCallback(
     return new Response('State mismatch', { status: 400 });
   }
 
-  const { provider, codeVerifier } = stateData;
+  const { provider, codeVerifier, returnPath } = stateData;
   const redirectUri = `${url.origin}/auth/callback`;
 
   let identity: string;
@@ -104,7 +107,7 @@ export async function handleAuthCallback(
     });
   }
 
-  return new Response(keyDeliveryPage(env.LATCH_AGE_SECRET_KEY, identity), {
+  return new Response(keyDeliveryPage(env.LATCH_AGE_SECRET_KEY, identity, returnPath || '/'), {
     headers: {
       'Content-Type': 'text/html',
       'Set-Cookie': 'latch_auth=; Path=/; Max-Age=0',
@@ -170,7 +173,7 @@ function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
-function keyDeliveryPage(ageSecretKey: string, identity: string): string {
+function keyDeliveryPage(ageSecretKey: string, identity: string, returnPath: string): string {
   const safeIdentity = escapeHtml(identity);
   const safeKey = JSON.stringify(ageSecretKey);
   const safeId = JSON.stringify(identity);
@@ -231,7 +234,7 @@ if (pubkey) {
   }).catch(() => {});
 }
 
-window.location.href = '/';
+window.location.href = ${JSON.stringify(returnPath)};
 </script>
 </body></html>`;
 }

@@ -42,6 +42,13 @@
     if (!key) {
       loadingEl.classList.add('hidden');
       loginEl.classList.remove('hidden');
+      // Preserve current path so we can return after login
+      var returnPath = window.location.pathname;
+      if (returnPath && returnPath !== '/') {
+        loginEl.querySelectorAll('a').forEach(function(a) {
+          a.href = a.href + '?return=' + encodeURIComponent(returnPath);
+        });
+      }
       return;
     }
 
