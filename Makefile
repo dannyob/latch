@@ -23,7 +23,7 @@ worker/node_modules: worker/package.json
 
 build-sw: worker/node_modules
 	cd worker && npx esbuild static/sw-src.js --bundle --outfile=static/sw.js --format=iife --platform=browser \
-		--conditions=require
+		--conditions=require --minify
 
 dev-worker: worker/node_modules
 	cd worker && npx wrangler dev
