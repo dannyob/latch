@@ -56,7 +56,7 @@
     readerEl.classList.remove('hidden');
 
     var currentPath = window.location.pathname;
-    if (currentPath.startsWith('/ipfs/')) {
+    if (currentPath.startsWith('/ipfs/') || currentPath.startsWith('/ipns/')) {
       loadContent(currentPath);
     }
 

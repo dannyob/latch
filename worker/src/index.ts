@@ -24,7 +24,7 @@ export default {
       return trackUserKey(request, env);
     }
 
-    if (url.pathname.startsWith('/ipfs/')) {
+    if (url.pathname.startsWith('/ipfs/') || url.pathname.startsWith('/ipns/')) {
       return env.ASSETS.fetch(new Request(new URL('/', request.url)));
     }
 

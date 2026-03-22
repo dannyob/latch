@@ -26,7 +26,7 @@ self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim(
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
-  if (!url.pathname.startsWith('/ipfs/')) return;
+  if (!url.pathname.startsWith('/ipfs/') && !url.pathname.startsWith('/ipns/')) return;
   event.respondWith(handleIpfsRequest(url.pathname));
 });
 
@@ -84,11 +84,18 @@ async function handleIpfsRequest(pathname) {
   }
 }
 
-async function tryFetch(vf, ipfsPath) {
+async function tryFetch(vf, path) {
   try {
-    // ipfsPath is like /ipfs/bafyXYZ/file.html — strip the /ipfs/ prefix
-    const cleanPath = ipfsPath.replace(/^\/ipfs\//, '');
-    const resp = await vf('ipfs://' + cleanPath);
+    // path is like /ipfs/bafyXYZ/file.html or /ipns/name/file.html
+    let url;
+    if (path.startsWith('/ipfs/')) {
+      url = 'ipfs://' + path.slice(6);
+    } else if (path.startsWith('/ipns/')) {
+      url = 'ipns://' + path.slice(6);
+    } else {
+      return null;
+    }
+    const resp = await vf(url);
     if (resp.ok) return resp;
     return null;
   } catch {
